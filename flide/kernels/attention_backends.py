@@ -58,10 +58,10 @@ class ExactAttention:
     kv_capacity: int
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T", "K1", "K2", "NT", "SC"])
 def _prepare_exact(R, ROWS, TABLE, CUQ, CUK, USED, KLENS, COVERED,
-                   T: tl.constexpr, K1: tl.constexpr, K2: tl.constexpr,
-                   NT: tl.constexpr, SR: tl.constexpr, SC: tl.constexpr):
+                   T, K1, K2, NT, SR: tl.constexpr, SC):
+    # Lengths and the leading stride vary per request; specializing them grows the disk cache without bound.
     tile = tl.program_id(0)
     lo, hi = tl.load(ROWS + tile * 10), tl.load(ROWS + tile * 10 + 1)
     q = lo + tl.arange(0, 64)
