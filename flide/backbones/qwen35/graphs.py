@@ -225,6 +225,7 @@ def _flat_layout(T: int, sess: bool = False) -> dict:
 
 
 class RequestGraphs:
+    memory_profile = None
     block_attention = True   # in flat graphs
     prefix_attention = True   # in flat graphs
     read_spots = True        # flat graphs read a request at the positions its fifth field lists
@@ -234,6 +235,7 @@ class RequestGraphs:
                  kmax: int = KMAX, branch_tokens: int = BRANCH_TOKENS, cont_ladder=CONT_LADDER,
                  tail_ladder=TAIL_LADDER):
         self.bb = bb
+        self.memory_profile = getattr(bb, "memory_profile", None)
         self.lm = bb.lm
         self.seq_ladder = tuple(sequence_ladder)
         self.width_ladder = tuple(width_ladder)
@@ -545,6 +547,8 @@ class RequestGraphs:
         kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
         cd = 2 * kd + vd
         p = mm(x, w["in"])
+        if profile := w.get("_memory_profile"):
+            profile.peak("gdn_projection", p)
         z = p[:, cd: cd + vd]
         a, beta = gdn.gates(p, nv)
         sb = self.sess if sess is not None else None
@@ -555,6 +559,8 @@ class RequestGraphs:
                          v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias, cu, chunks, levels, h0,
                          resume=None if sb is None else sb["S"][i],
                          resume_idx=None if sb is None else sess["resume"], split=split)
+        if profile:
+            profile.peak("gdn_states", ht)
         if sb is not None:   # the state and the last four convolution inputs at both save points
             for key, conv_key, convt_key, state_key in (("snap", "snapconv", "snapconvT", "snapS"),
                                                          ("snap2", "snapconv2", "snapconvT2", "snapS2")):
@@ -736,6 +742,8 @@ class RequestGraphs:
         kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
         cd = 2 * kd + vd
         p = mm(x, w["in"])
+        if profile := w.get("_memory_profile"):
+            profile.peak("gdn_projection", p)
         z = p[:, cd: cd + vd]
         a, beta = gdn.gates(p, nv)
         if real is not None:
@@ -745,6 +753,8 @@ class RequestGraphs:
         o, ht = gdn.flat(q.view(1, T, m.num_k_heads, m.head_k_dim), k.view(1, T, m.num_k_heads, m.head_k_dim),
                          v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias, cu, chunks, levels, h0,
                          resume=resume, resume_idx=resume_idx, split=True)
+        if profile:
+            profile.peak("gdn_states", ht)
         return p, o, ht, z
 
     def _qkv(self, m, w, x):
@@ -752,6 +762,8 @@ class RequestGraphs:
         hd = m.head_dim
         nh, nkv = w["heads"]
         p = mm(x, w["qkv"])
+        if profile := w.get("_memory_profile"):
+            profile.peak("qkv", p)
         qg = p[:, : nh * 2 * hd].view(T, nh, 2 * hd)
         k = p[:, nh * 2 * hd: nh * 2 * hd + nkv * hd].view(T, nkv, hd)
         v = p[:, nh * 2 * hd + nkv * hd:].view(T, nkv, hd)
@@ -1423,6 +1435,9 @@ class RequestGraphs:
                         copies.add(sb["convT"][i][j, at: at + c2.shape[0], 4 - c2.shape[1]:], c2)
                         at += c2.shape[0]
             kv, c0 = entry.kv, cstart[j]
+            if profile := self.memory_profile:
+                for i in sb["K"]:
+                    profile.restore(*kv[i], start)
             if isinstance(kv, Views):
                 copies.many([t[c0: c0 + start] for i in sb["K"] for t in (sb["K"][i], sb["V"][i])],
                             [t[:start] for i in sb["K"] for t in kv[i]])
@@ -1472,6 +1487,8 @@ class RequestGraphs:
         states = {"S": Views(zip(sids, out[: len(S)]), s_bytes),
                   "conv": Views(((i, cv[3 * k: 3 * k + 3]) for k, i in enumerate(wids)), c_bytes)}
         kvs = out[fixed:]
+        if profile := self.memory_profile:
+            profile.snapshot(S, conv, kvs)
         return {mark: states}, Views(((i, (kvs[2 * k], kvs[2 * k + 1])) for k, i in enumerate(kids)),
                                      sum(t.numel() * t.element_size() for t in kv))
 
@@ -1594,6 +1611,8 @@ class RequestGraphs:
             K0, V0 = entry.kv[i]
             self.K[i][:pos].copy_(K0[:pos])
             self.V[i][:pos].copy_(V0[:pos])
+            if profile := self.memory_profile:
+                profile.restore(K0, V0, pos)
         self.P.fill_(pos)
         self.pos_start.fill_(pos)
 
@@ -1617,6 +1636,8 @@ class RequestGraphs:
         it = iter(views)
         states = {pos: {"S": {i: next(it) for i in S}, "conv": {i: [next(it) for _ in conv[i]] for i in conv}}}
         kv = {i: (next(it), next(it)) for i in self.K}
+        if profile := self.memory_profile:
+            profile.snapshot(states[pos]["S"], states[pos]["conv"], kv)
         return states, kv
 
     def snapshot_mark(self, pos: int):
@@ -1933,6 +1954,8 @@ class RequestGraphs:
         kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
         cd = 2 * kd + vd
         p = mm(x, w["in"])
+        if profile := w.get("_memory_profile"):
+            profile.peak("gdn_projection", p)
         z = p[:, cd : cd + vd]
         src_view = tb["tree_src"][: 3 * T].view(3, T)   # contiguous [3, T] stride (T, 1)
 
@@ -1959,6 +1982,8 @@ class RequestGraphs:
                     resume=tb["h_resume"][i], resume_idx=tb["gdn_resume_idx"],
                 )
             tb["snap_buf"][i].copy_(ht.index_select(0, tb["snap_state_idx"]))
+            if profile:
+                profile.peak("gdn_states", ht)
             o_out = o.reshape(T, nv, m.head_v_dim)
         else:
             # Exact CPU reference path for unit tests without CUDA/Triton (reuses single shared h_buf & gdn_o_buf).
@@ -2636,6 +2661,8 @@ class RequestGraphs:
                             for dst_lo, src_lo, length in runs:
                                 copies.add(tb["k_pools"][i][dst_lo : dst_lo + length], K0[src_lo : src_lo + length])
                                 copies.add(tb["v_pools"][i][dst_lo : dst_lo + length], V0[src_lo : src_lo + length])
+                                if profile := self.memory_profile:
+                                    profile.restore(K0, V0, length)
                 copies.run()
 
             return {
@@ -2698,6 +2725,8 @@ class RequestGraphs:
                         copies.add(dst[at: at + x.shape[0]], x)
                         at += x.shape[0]
                 kv = {i: (dsts[2 * n], dsts[2 * n + 1]) for n, i in enumerate(tb["k_pools"])}
+            if profile := self.memory_profile:
+                profile.snapshot(st_S, st_conv, None if using_arena else kv)
             saved_out[nid] = {
                 "pos": end_pos,
                 "states": {end_pos: {"S": st_S, "conv": st_conv}},

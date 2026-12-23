@@ -24,6 +24,7 @@ from .env import async_copies, check_cuda, check_torch, copies_done, empty_cache
 from .schedule import group as group_pieces, schedule, split_plan
 from ..kernels import gpu, launcher
 from . import kcache
+from .memory import HybridMemoryManager, MemoryBudget
 from ..formats.schema import SystemOneRequest
 from .session import BLOCK, _Hashes, Entry, auto_bytes, reserve
 from .tree_plan import PackedTokenTracker, TreeRequest, build_tree_plan
@@ -467,6 +468,8 @@ class Engine:
                     device=self.backbone.device,
                     dtype=getattr(self.backbone, "dtype", None),
                 )
+                local_bb = getattr(self.backbone, "_local", self.backbone)
+                self.sessions.memory_profile = getattr(local_bb, "memory_profile", None)
                 log.info("[experimental] prefix-tree RadixKVArena enabled (mark_dtype=%s, min_tokens=%d)",
                          self.session_mark_dtype, session_min_tokens)
             else:
@@ -537,6 +540,16 @@ class Engine:
         log.info("memory: model %.2f GiB, graphs %.2f GiB (%d), sessions and work space %.2f GiB, reserved %.2f GiB, "
                  "device used %.2f GiB",
                  mem[0], mem_graphs[1] - mem[1], n_graphs, end[1] - mem_graphs[1], end[1], end[2])
+
+    def init_memory_manager(self, budget: MemoryBudget) -> HybridMemoryManager:
+        """Configure ID accounting after loading and before serving. Existing tensor caches stay separate."""
+        if getattr(self, "memory_manager", None) is not None:
+            raise RuntimeError("memory manager already initialized")
+        if isinstance(getattr(self, "sessions", None), RadixKVArena):
+            self.memory_manager = self.sessions.init_memory_manager(budget)
+        else:
+            self.memory_manager = HybridMemoryManager(budget, device=self.backbone.device)
+        return self.memory_manager
 
     def _join(self, share: "Engine", model: str, format: str | None, budget: int | None, format_options: dict) -> None:
         """This engine as another LoRA adapter on `share`'s backbone: its own family, prompts, heads and budget; the

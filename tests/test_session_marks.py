@@ -149,3 +149,20 @@ if __name__ == "__main__":
     main()
 
 # SPDX-License-Identifier: Apache-2.0
+
+
+def test_graph_profile_distinguishes_mark_from_saved_kv_length():
+    from flide.runtime.memory_profile import MemoryProfile
+    from flide.states import _bytes
+
+    g, plen = saving_graphs()
+    g.memory_profile = MemoryProfile()
+    g.S, g.conv = g.S_mark, g.conv_mark
+    g.P, g.pos_start = torch.zeros(1), torch.zeros(1)
+    states, kv = g._saved(256, g.S, g.conv, upto=plen)
+    g.restore(Entry(range(plen), states, kv), 256)
+    copies = g.memory_profile.copies
+    assert copies["kv_restore"] == _bytes(kv) * 256 // plen
+    assert copies["kv_snapshot"] == _bytes(kv)
+    assert copies["gdn_snapshot"] == _bytes(states[256]["S"])
+    assert copies["conv_snapshot"] == _bytes(states[256]["conv"])

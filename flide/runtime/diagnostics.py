@@ -27,6 +27,17 @@ def diagnostics(engine, *, memory_details: bool = False) -> dict:
     name = str(backbone.device)
     memory = {"device": name, "sampled_at": time.time(), "available": False}
     result = {"memory": memory, "cuda_graphs": graph_stats}
+    manager = getattr(engine, "memory_manager", None)
+    if manager is not None:
+        memory["id_manager"] = manager.stats()
+    bb = getattr(backbone, "_local", backbone)
+    profile = getattr(bb, "memory_profile", None)
+    if profile is not None:
+        memory.update(profile.stats())
+    if memory_details and hasattr(bb, "memory_profile"):
+        from .memory_profile import decoder_memory
+
+        memory["decoder"] = decoder_memory(engine, bb)
     if name.split(":", 1)[0] != "cuda" or not torch.cuda.is_initialized():
         return result
     device = torch.device(name)
@@ -39,6 +50,7 @@ def diagnostics(engine, *, memory_details: bool = False) -> dict:
         available=True, allocated_bytes=allocated, reserved_bytes=reserved,
         reserved_unallocated_bytes=reserved - allocated,
         active_bytes=stats.get("active_bytes.all.current", 0),
+        inactive_split_ratio=stats.get("inactive_split_bytes.all.current", 0) / reserved if reserved else 0.0,
         inactive_split_bytes=stats.get("inactive_split_bytes.all.current", 0),
         peak_allocated_bytes=stats.get("allocated_bytes.all.peak", 0),
         peak_reserved_bytes=stats.get("reserved_bytes.all.peak", 0),

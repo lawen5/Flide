@@ -23,6 +23,7 @@ from __future__ import annotations
 
 
 import logging
+import os
 import re
 from typing import Any, Sequence
 
@@ -461,6 +462,14 @@ class Qwen35(Backbone):
                 for key in ("down", "out", "o"):
                     if key in w:
                         w[key] = RowParallel(w[key])
+
+        self.memory_profile = None
+        if os.environ.get("FLIDE_MEMORY_PROFILE") == "1":
+            from ...runtime.memory_profile import MemoryProfile
+
+            self.memory_profile = MemoryProfile()
+            for w in self._w:
+                w["_memory_profile"] = self.memory_profile
 
     def shard(self, rank: int, size: int, cuts: list | None = None) -> None:
         """Keep this rank's part of every decoder projection (tensor parallelism, runtime/tp.py; the parts are
@@ -1239,6 +1248,8 @@ class Qwen35(Backbone):
         kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
         cd = 2 * kd + vd
         p = mm(x, w["in"])
+        if profile := w.get("_memory_profile"):
+            profile.peak("gdn_projection", p)
         z = p[:, cd: cd + vd]
         S0 = saved = None
         if b.resumes:
@@ -1259,6 +1270,8 @@ class Qwen35(Backbone):
                 q, k = l2norm_fwd(q)[0], l2norm_fwd(k)[0]
             o, ht = gdn.flat(q, k, v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias, lay["cu"],
                              lay["chunks"], lay["levels"], lay["h0"], resume=S0, resume_idx=lay["first"])
+        if profile:
+            profile.peak("gdn_states", ht)
         if lay["saves"]:
             idx = lay["window"]
             rows = p[:, :cd].index_select(0, idx.clamp(0, T - 1))
@@ -1270,6 +1283,8 @@ class Qwen35(Backbone):
                 rec = b.saved.setdefault(j, {"states": {}, "kv": {}})["states"].setdefault(e, {"S": {}, "conv": {}})
                 rec["S"][i] = ht[r].clone()
                 rec["conv"][i] = [rows[n, :, lo:hi].T.clone(memory_format=torch.contiguous_format) for lo, hi in parts]
+                if profile:
+                    profile.snapshot(rec["S"][i], rec["conv"][i])
         y = self._gdn_out(o.reshape(T, nv, m.head_v_dim), z, m)
         return mm(y, w["out"])
 
@@ -1304,6 +1319,8 @@ class Qwen35(Backbone):
             tq = tuple(t.index_select(0, rows) for t in tok)
         else:
             p = mm(x, w["qkv"])
+            if profile := w.get("_memory_profile"):
+                profile.peak("qkv", p)
             qg = p[:, : nh * 2 * hd].view(T, nh, 2 * hd)
             q, gate = qg[..., :hd], qg[..., hd:]
             k = p[:, nh * 2 * hd: nh * 2 * hd + nkv * hd].view(T, nkv, hd)
@@ -1319,6 +1336,9 @@ class Qwen35(Backbone):
         C, Tp = b.ctx, b.n_prefix_tokens
         Kc = k.new_empty((C["len"], nkv, hd))
         Vc = v.new_empty((C["len"], nkv, hd))
+        profile = w.get("_memory_profile")
+        if profile:
+            profile.peak("kv_context", Kc, Vc)
         Kc.index_copy_(0, C["index"], k[:Tp])
         Vc.index_copy_(0, C["index"], v[:Tp])
         for j, entry, start in b.resumes:
@@ -1326,11 +1346,15 @@ class Qwen35(Backbone):
             K0, V0 = entry.kv[i]
             Kc[c0: c0 + start].copy_(K0[:start])
             Vc[c0: c0 + start].copy_(V0[:start])
+            if profile:
+                profile.restore(K0, V0, start)
         o = attn_kernel.attention(q, Kc, Vc, k, v, tq, k1, tok, R, m.scaling, 0, cfg, qranges=qr,
                                   backend_metadata=mask[0] if rows is None else None)
         for j in b.marks:
             c0, P = C["start"][j], C["P"][j]
             b.saved.setdefault(j, {"states": {}, "kv": {}})["kv"][i] = (Kc[c0: c0 + P].clone(), Vc[c0: c0 + P].clone())
+            if profile:
+                profile.snapshot(kv=b.saved[j]["kv"][i])
         return mm(gate_out(o, gate), w["o"])
 
     # ---- [experimental] single-pass prefix-tree forward (--prefix-tree) ------------
@@ -1473,6 +1497,8 @@ class Qwen35(Backbone):
         kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
         cd = 2 * kd + vd
         p = mm(x, w["in"])
+        if profile := w.get("_memory_profile"):
+            profile.peak("gdn_projection", p)
         z = p[:, cd : cd + vd]
         S0 = saved_conv = None
         if resume_items:
@@ -1504,6 +1530,8 @@ class Qwen35(Backbone):
                     lay["cu"], lay["chunks"], lay["levels"], lay["h0"],
                     resume=S0, resume_idx=lay["first"],
                 )
+        if profile:
+            profile.peak("gdn_states", ht)
         if lay["saves"]:
             idx = lay["window"]
             rows = p[:, :cd].index_select(0, idx.clamp(0, T - 1))
@@ -1518,6 +1546,8 @@ class Qwen35(Backbone):
                 st_rec["conv"][i] = [
                     rows[n_idx, :, lo:hi].T.clone(memory_format=torch.contiguous_format) for lo, hi in parts
                 ]
+                if profile:
+                    profile.snapshot(st_rec["S"][i], st_rec["conv"][i])
         y = self._gdn_out(o.reshape(T, nv, m.head_v_dim), z, m)
         return mm(y, w["out"])
 
@@ -1534,6 +1564,8 @@ class Qwen35(Backbone):
             kr = key_ranges_dev[:, rows].contiguous()
         else:
             p = mm(x, w["qkv"])
+            if profile := w.get("_memory_profile"):
+                profile.peak("qkv", p)
             qg = p[:, : nh * 2 * hd].view(T, nh, 2 * hd)
             q, gate = qg[..., :hd], qg[..., hd:]
             k = p[:, nh * 2 * hd : nh * 2 * hd + nkv * hd].view(T, nkv, hd)
@@ -1575,6 +1607,8 @@ class Qwen35(Backbone):
                     K_s = k_parts[0].clone() if len(k_parts) == 1 else torch.cat(k_parts, dim=0)
                     V_s = v_parts[0].clone() if len(v_parts) == 1 else torch.cat(v_parts, dim=0)
                     saved_out.setdefault(nid, {"pos": end_pos, "states": {}, "kv": {}})["kv"][i] = (K_s, V_s)
+                    if profile:
+                        profile.snapshot(kv=(K_s, V_s))
             q = q_use
 
         k_pool = v_pool = pt = None
@@ -1594,6 +1628,9 @@ class Qwen35(Backbone):
                 n_pool_pages = (int(page_table_dev.max().item()) + 1) if page_table_dev.numel() else 1
                 k_pool = k.new_zeros((n_pool_pages * pg, nkv, hd))
                 v_pool = v.new_zeros((n_pool_pages * pg, nkv, hd))
+                profile = w.get("_memory_profile")
+                if profile:
+                    profile.peak("kv_context", k_pool, v_pool)
                 filled_pages: set[tuple[int, ...]] = set()
                 for nid, entry, st in resume_items:
                     nd = plan.nodes[nid]
@@ -1610,6 +1647,8 @@ class Qwen35(Backbone):
                         dst_lo = phys_pg * pg
                         k_pool[dst_lo : dst_lo + (src_hi - src_lo)].copy_(K0[src_lo:src_hi])
                         v_pool[dst_lo : dst_lo + (src_hi - src_lo)].copy_(V0[src_lo:src_hi])
+                        if profile:
+                            profile.restore(K0, V0, src_hi - src_lo)
                 pt = page_table_dev
 
         o = attention_tree(

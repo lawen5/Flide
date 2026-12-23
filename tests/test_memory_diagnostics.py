@@ -138,3 +138,67 @@ def test_details_survive_frontend_control_channel(cuda):
         worker.join(timeout=2)
         replies.put(None)
         remote._planners._pool.shutdown(wait=True)
+
+
+def test_profile_counts_rows_snapshots_and_maxima_without_retaining_tensors():
+    import weakref
+    from flide.runtime.memory_profile import MemoryProfile
+
+    profile = MemoryProfile()
+    k = torch.zeros((6, 2), dtype=torch.float16)
+    v = torch.zeros((6, 3), dtype=torch.float32)
+    ref = weakref.ref(k)
+    profile.peak("qkv", k, v)
+    profile.peak("qkv", v)
+    profile.restore(k, v, 2)
+    profile.snapshot(k, [v], {0: (k, v)})
+    before = profile.stats()
+    profile.restore(k, v, 1)
+    del k
+    assert ref() is None
+    assert before["temporary_peak_bytes"]["qkv"] == 96
+    assert before["copy_bytes"]["kv_restore"] == 32
+    assert profile.copies["kv_restore"] == 48
+    assert profile.copies["kv_snapshot"] == 96
+    assert profile.copies["gdn_snapshot"] == 24
+    assert profile.copies["conv_snapshot"] == 72
+
+
+@pytest.mark.parametrize("radix", [True, False])
+def test_decoder_details_count_fused_storage_once_and_split_marks(radix):
+    from flide.runtime.memory_profile import MemoryProfile
+    from flide.states import Entry, Views
+
+    model = engine("cpu")
+    layer = torch.nn.Linear(3, 4, bias=False)
+    model.backbone = SimpleNamespace(
+        device="cpu", layers=[layer, torch.nn.Identity()], layer_types=["linear_attention", "full_attention"],
+        _w=[{"in": layer.weight[:2]}, {"qkv": torch.zeros(5, dtype=torch.float16)}],
+        memory_profile=MemoryProfile())
+    mark = {"S": {0: torch.zeros(8, dtype=torch.bfloat16)}, "conv": {0: [torch.zeros(3)]}}
+    states = {64: mark}
+    kv = Views({1: (torch.zeros(4), torch.zeros(4))}, 32)
+    if radix:
+        leaf = SimpleNamespace(children={}, mark_states={}, kv_payload=kv)
+        node = SimpleNamespace(children={1: leaf}, mark_states=states, kv_payload=None)
+        model.sessions = SimpleNamespace(root=SimpleNamespace(children={0: node}))
+    else:
+        model.sessions = SimpleNamespace(entries={0: Entry([], states, kv)})
+    light = diagnostics(model)["memory"]
+    assert "decoder" not in light and light["copy_bytes"]["kv_restore"] == 0
+    details = diagnostics(model, memory_details=True)["memory"]["decoder"]
+    assert details["totals"] == dict(weight_bytes=58, kv_bytes=32, gdn_bytes=16, conv_bytes=12)
+    assert details["layers"][0]["kv_bytes"] == details["layers"][1]["conv_bytes"] == 0
+    assert json.loads(json.dumps(details)) == details
+
+
+def test_radix_copy_accounting_tracks_only_cloned_views():
+    from flide.runtime.memory_profile import MemoryProfile
+    from flide.runtime.radix_arena import _own
+
+    profile = MemoryProfile()
+    x = torch.zeros(512)
+    assert _own(x, profile) is x
+    assert profile.copies["radix_kv_clone"] == 0
+    assert _own(x[:8], profile).data_ptr() != x.data_ptr()
+    assert profile.copies["radix_kv_clone"] == 32

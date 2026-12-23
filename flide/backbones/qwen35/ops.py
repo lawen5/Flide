@@ -114,6 +114,8 @@ def last_qkv(m, w, x, rows, cos, sin):
     k = norm_rope(kv[:, : nkv * hd].view(T, nkv, hd), cos, sin, m.k_norm.weight, norm_eps(m.q_norm))
     v = kv[:, nkv * hd:].view(T, nkv, hd)
     qg = mm(x.index_select(0, rows), wq).view(-1, nh, 2 * hd)
+    if profile := w.get("_memory_profile"):
+        profile.peak("qkv", qg, kv)
     q = norm_rope(qg[..., :hd], cos.index_select(0, rows), sin.index_select(0, rows), m.q_norm.weight, norm_eps(m.q_norm))
     return q, qg[..., hd:], k, v
 

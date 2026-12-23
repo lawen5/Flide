@@ -502,6 +502,8 @@ def _moe_parts(x: torch.Tensor, w: dict, mm, swiglu):
     defer_weight = "nvfp4" in w and K == 8 and x.shape[1] >= 4 and x.shape[1] % 4 == 0
     y = experts(x, w, None if defer_weight else top, ids, swiglu)
     shared = mm(swiglu(mm(x, w["shared_gate_up"]), w["shared_inter"]), w["shared_down"])
+    if profile := w.get("_memory_profile"):
+        profile.peak("moe", logits, gate, top, ids, y, shared)
     if "nvfp4" in w and (K != 8 or x.shape[1] < 4 or x.shape[1] % 4):
         # Other shapes keep the materialized expert sum and BF16 boundary.
         y = y.reshape(x.shape[0], K, x.shape[1]).sum(dim=1).to(x.dtype)

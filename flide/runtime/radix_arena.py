@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any, Sequence
 
 import numpy as np
@@ -132,7 +133,7 @@ def _tensors(x: Any):
             yield from _tensors(v)
 
 
-def _own(x: Any):
+def _own(x: Any, profile=None, counter="radix_kv_clone"):
     """`x` (a mark's states, or a prefix's keys and values) with each tensor whose allocation also holds memory outside
     `x` copied into an allocation of its own, so what the trie keeps holds no memory it does not count. qwen3_5's
     session graphs save a prefix's states, convolution windows and keys and values in one allocation (`_carve`): a mark
@@ -153,7 +154,12 @@ def _own(x: Any):
 
     def copy(v):
         if isinstance(v, torch.Tensor):
-            return v.clone() if where(v) in shared else v
+            if where(v) not in shared:
+                return v
+            result = v.clone()
+            if profile is not None:
+                profile.copies[counter] += result.nbytes
+            return result
         if isinstance(v, dict):
             return {k: copy(u) for k, u in v.items()}
         if isinstance(v, (list, tuple)):
@@ -257,6 +263,44 @@ class StepPlan:
     reset: bool = False        # True when Rank 0 cleared the arena before this step
 
 
+class RadixPrefixPolicy:
+    """Use the actual tree's leaf queues. Binding a node never creates a second LRU."""
+
+    def __init__(self, arena):
+        self.arena = arena
+
+    def validate(self, key):
+        if not isinstance(key, RadixNode) or key is self.arena.root:
+            raise ValueError("publish requires a live non-root RadixNode")
+        node = key
+        while node is not self.arena.root:
+            parent = node.parent
+            if parent is None or parent.children.get(node.edge_hashes[0]) is not node:
+                raise ValueError("detached or foreign RadixNode")
+            node = parent
+
+    def touch(self, key):
+        self.arena._touch_node(key)
+
+    def candidates(self, bindings):
+        for queue in (self.arena._probation, self.arena._protected):
+            for node in queue.values():
+                if node in bindings and not (node.compat_entry_ids & self.arena.pinned):
+                    yield node
+
+
+def _with_id_lock(fn):
+    """Serialize changes to tree membership and victim order with ID transactions when attached."""
+    @wraps(fn)
+    def guarded(self, *args, **kwargs):
+        if self._id_manager is None:
+            return fn(self, *args, **kwargs)
+        with self._id_manager._lock:
+            return fn(self, *args, **kwargs)
+
+    return guarded
+
+
 class RadixKVArena:
     """Patricia radix prefix cache with static paged KV pools, index-0 dump page, and O(1) leaf-only SLRU."""
 
@@ -279,6 +323,8 @@ class RadixKVArena:
         if page_size <= 0 or page_size % 16 != 0:
             raise ValueError(f"page_size must be a positive multiple of 16, got {page_size}")
 
+        self._id_manager = None
+        self.memory_profile = None
         self._budget = max(0, int(budget_bytes))
         self.page_size = int(page_size)
         self.min_tokens = int(min_tokens)
@@ -342,6 +388,29 @@ class RadixKVArena:
             self.attach_layers(layers, device=device, dtype=dtype)
         else:
             self._configure_logical_budget(self._budget)
+
+    def init_memory_manager(self, budget):
+        """Bind physical ID ownership to this arena's verified prefix nodes before serving."""
+        from .memory import HybridMemoryManager
+
+        if self._id_manager is not None:
+            raise RuntimeError("memory manager already initialized")
+        self._id_manager = HybridMemoryManager(budget, device=self.device, policy=RadixPrefixPolicy(self))
+        return self._id_manager
+
+    @_with_id_lock
+    def lookup_ids(self, handle: PinHandle):
+        """A partial edge hit may use a completed ancestor, never the unmatched edge's tail."""
+        if self._id_manager is None or handle.released:
+            return None
+        node = handle.deepest_node
+        while node is not None and node is not self.root:
+            if node.depth_tokens <= handle.matched_tokens:
+                lease = self._id_manager.lookup(node)
+                if lease is not None:
+                    return node.depth_tokens, lease
+            node = node.parent
+        return None
 
     @property
     def k_pools(self) -> dict[int, Any]:
@@ -567,6 +636,7 @@ class RadixKVArena:
                 self._enqueue_leaf(cur)
             cur = cur.parent
 
+    @_with_id_lock
     def reap_events(self) -> int:
         """Release any PinHandles whose GPU completion event has finished. Returns count reaped."""
         if not self._pending_unpins:
@@ -596,11 +666,13 @@ class RadixKVArena:
         if handle.deepest_node is not None:
             self._unpin_chain_to_root(handle.deepest_node)
 
+    @_with_id_lock
     def unpin(self) -> None:
         """The engine's forward is done with the entries it pinned (as `SessionCache.unpin`): a pinned parent was
         never dropped here, so only the pins go."""
         self.pinned.clear()
 
+    @_with_id_lock
     def unpin_on_event(self, handle: PinHandle, event: Any = None) -> None:
         """Schedule `handle` to release its pages once `event` completes (immediately if `event is None`)."""
         if handle.released:
@@ -678,6 +750,7 @@ class RadixKVArena:
                     self._protected_bytes = max(0, self._protected_bytes - mb)
             self.replaced += 1
 
+    @_with_id_lock
     def _evict_one_leaf(self, skip_compat_ids: set[int] | None = None) -> bool:
         """Evict one unpinned leaf node in O(1) (probation LRU first, then protected LRU)."""
         self.reap_events()
@@ -702,6 +775,8 @@ class RadixKVArena:
             p_kv = _slice_kv_payload(victim.kv_payload, parent.depth_tokens, clone=True)
             if p_kv is not None:
                 pb = _bytes(p_kv)
+                if self.memory_profile is not None:
+                    self.memory_profile.copies["radix_kv_clone"] += pb
                 if self.used - victim.total_bytes + pb <= self._budget:
                     parent.kv_payload = p_kv
                     parent.payload_bytes = pb
@@ -711,6 +786,8 @@ class RadixKVArena:
                     parent.mark_states.clear()
                     parent.mark_bytes = 0
                     self.used_mark_bytes = max(0, self.used_mark_bytes - mb)
+        if self._id_manager is not None:
+            self._id_manager.discard(victim)
         if parent is not None:
             parent.children.pop(victim.edge_hashes[0], None)
         for p in reversed(victim.pages):
@@ -874,6 +951,7 @@ class RadixKVArena:
             return mark_pos
         return mark_pos if mark_pos > 0 else matched_tok
 
+    @_with_id_lock
     def match_and_pin(
         self,
         tokens: Sequence[int] | np.ndarray,
@@ -910,6 +988,12 @@ class RadixKVArena:
             mark_node=mark_node,
         )
 
+    def _own_payload(self, payload, counter="radix_kv_clone"):
+        if self.memory_profile is None:
+            return _own(payload)
+        return _own(payload, self.memory_profile, counter)
+
+    @_with_id_lock
     def insert_prefix(
         self,
         tokens: Sequence[int] | np.ndarray,
@@ -951,7 +1035,8 @@ class RadixKVArena:
         if mark_states:
             for mpos, mval in mark_states.items():
                 if 0 < mpos <= len(arr) and mpos % self.page_size == 0:
-                    norm_marks[mpos] = _own(_cast_mark_state(mval, self.mark_dtype))
+                    state = _cast_mark_state(mval, self.mark_dtype)
+                    norm_marks[mpos] = self._own_payload(state, "radix_mark_clone")
 
         node = self.root
         b_idx = 0
@@ -1015,6 +1100,8 @@ class RadixKVArena:
                                 if sliced_kv is None:
                                     continue
                                 sliced_pb = _bytes(sliced_kv)
+                                if self.memory_profile is not None:
+                                    self.memory_profile.copies["radix_kv_clone"] += sliced_pb
                         mb = _bytes(mval)
                         need_extra = mb + sliced_pb
                         if self.used + need_extra <= self._budget:
@@ -1039,7 +1126,7 @@ class RadixKVArena:
                         and self._find_backing_kv(node, node.depth_tokens) is None):
                     pb = _bytes(kv_payload)
                     if self.used + pb <= self._budget:
-                        node.kv_payload = _own(kv_payload)
+                        node.kv_payload = self._own_payload(kv_payload)
                         node.payload_bytes = pb
                         self.used_payload_bytes += pb
                         if node.node_id in self._protected:
@@ -1097,7 +1184,7 @@ class RadixKVArena:
                 if new_pages is None:
                     return None
             try:   # once there is room, before the trie changes
-                kept = _own(kv_payload)
+                kept = self._own_payload(kv_payload)
             except BaseException:
                 if pages is None:
                     self.release_reserved_pages(new_pages)
@@ -1287,6 +1374,7 @@ class RadixKVArena:
             out.insert(0, prev)
         return tuple(out)
 
+    @_with_id_lock
     def match(self, tokens, media_keys=None, precomputed_hashes=None) -> tuple[Entry | None, int]:
         """SessionCache-compatible match returning `(Entry | None, start_pos)`."""
         handle = self.match_and_pin(
@@ -1314,6 +1402,7 @@ class RadixKVArena:
         mnode.compat_entry_ids.add(id(entry))
         return entry, pos
 
+    @_with_id_lock
     def insert(self, entry: Entry, parent: Entry | None = None, media_keys=None, precomputed_hashes=None) -> None:
         """SessionCache-compatible insert delegating to the Patricia trie."""
         if not entry.states:
@@ -1334,11 +1423,14 @@ class RadixKVArena:
             res.compat_entry_ids &= self.pinned
         res.compat_entry_ids.add(id(entry))
 
+    @_with_id_lock
     def clear(self) -> None:
         """Drop every trie node and return all physical pages (1..max_pages) to the free list."""
         stack = list(self.root.children.values())
         while stack:
             n = stack.pop()
+            if self._id_manager is not None:
+                self._id_manager.discard(n)
             _free_kv_payload(n.kv_payload)
             stack.extend(n.children.values())
         self.root.children.clear()
