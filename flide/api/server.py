@@ -135,14 +135,18 @@ def _query_options(params, debias: int) -> dict:
 
 def create_app(engine, model_name: str, description: str = "", release_date: str = "", batcher=None,
                ready=None, api_key: str | None = None, with_meta: bool | None = None, admission=None,
-               others: dict | None = None) -> FastAPI:
+               others: dict | None = None, include_meta: bool | None = None) -> FastAPI:
     """`ready`, when given, is asked by /health (503 "loading" until it says yes): front ends start before the model
-    has loaded. `api_key`: every route but /health takes `Authorization: Bearer <key>` (auth.py). `with_meta` False:
+    has loaded. `api_key`: all routes by default take `Authorization: Bearer <key>` (auth.py). `with_meta` False:
     answers leave out the family's metadata and timings. Both default to the environment (FLIDE_API_KEY,
     FLIDE_NO_META), which is how `serve` hands them to its front-end processes. `others`: {name: (engine,
     batcher)} served beside the model under their own names (serve --lora); a request's `model` picks one."""
     if api_key is None:
         api_key = os.environ.get("FLIDE_API_KEY") or None
+    if include_meta is not None:
+        if with_meta is not None and with_meta != include_meta:
+            raise ValueError("include_meta and with_meta disagree")
+        with_meta = include_meta
     if with_meta is None:
         with_meta = os.environ.get("FLIDE_NO_META", "") not in ("1", "true", "yes", "on")
     family = engine.format
@@ -303,7 +307,8 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
     if api_key:   # inside _Stamp, so a refused request still gets its request id
         from .auth import BearerKey
 
-        app.add_middleware(BearerKey, key=api_key)
+        app.add_middleware(BearerKey, key=api_key,
+                           open_paths=("/health",) if os.environ.get("FLIDE_PUBLIC_HEALTH") == "1" else ())
     app.add_middleware(_Stamp)
 
     @app.get("/health")
@@ -384,11 +389,11 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         return {"status": "ok", "sessions": sessions.stats() if sessions is not None else None}
 
     @app.get("/stats")
-    async def stats():
+    async def stats(memory_details: bool = False):
         """What the server has done since it started: rounds, requests, where the GPU thread's time went, and what
         the session cache holds. Read-only, unlike /flush_cache."""
         remote = getattr(batcher, "stats", None)
-        payload = remote() if remote is not None else {}
+        payload = remote(**({"memory_details": True} if memory_details else {})) if remote is not None else {}
         if isinstance(payload, cf.Future):
             payload = await asyncio.wrap_future(payload)
         # several replicas: one dict each

@@ -157,6 +157,12 @@ def run(args) -> None:
         if refused:
             raise SystemExit(f"--replicas does not run with {', '.join(refused)}")
     loras = {}
+    round_options = {}
+    if args.max_batch_tokens is not None:
+        if args.budget is not None and args.budget != args.max_batch_tokens:
+            raise SystemExit("--max-batch-tokens and --budget must agree")
+        args.budget = args.max_batch_tokens
+        round_options["max_round_tokens"] = args.budget
     if args.lora:
         refused = [flag for on, flag in ((args.frontends > 0, "--frontends"), (args.replicas > 1, "--replicas"),
                                          (args.tp > 1, "--tp"),
@@ -191,6 +197,7 @@ def run(args) -> None:
                                 args.access_log, replicas=args.replicas, slack=args.route_slack,
                                 admission=admission is not None, **exp_kw)
         engine_options = dict(model=model_dir, format=family.name, device="cuda:0", dtype=args.dtype, budget=args.budget,
+                              attention_backend=args.attention_backend,
                               backbone_options={"cuda_graphs": not args.no_cuda_graphs, "quantize": args.quantize,
                                                 "tp": args.tp},
                               session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
@@ -199,7 +206,7 @@ def run(args) -> None:
                               experimental_prefix_tree=args.experimental_prefix_tree,
                               session_mark_dtype=args.session_mark_dtype,
                               **_family_options(family, options))
-        batcher_options = dict(planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
+        batcher_options = dict(planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms, **round_options)
         limits = (args.max_running_requests, args.max_queued_requests) if admission is not None else None
         return frontend.serve_replicas(functools.partial(build_batcher, engine_options, batcher_options), gpus, fronts,
                                        limits)
@@ -231,6 +238,7 @@ def run(args) -> None:
         else:
             log.info("--vllm-kv: %s reads its own copy of the weights; vLLM's are shared with dense Qwen2.5 and Qwen3", kind)
     engine = Engine(model_dir, format=family.name, device=args.device, dtype=args.dtype, budget=args.budget,
+                    attention_backend=args.attention_backend,
                     backbone_options={"cuda_graphs": not args.no_cuda_graphs, "quantize": args.quantize, "tp": args.tp,
                                       **shared},
                     session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
@@ -242,14 +250,14 @@ def run(args) -> None:
     from ..runtime.online import Batcher, RadixBatcher
 
     batcher_cls = RadixBatcher if args.experimental_prefix_tree else Batcher
-    batcher = batcher_cls(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
+    batcher = batcher_cls(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms, **round_options)
     others = {}
     for n, d in loras.items():   # each with its own family, prompts and heads; the calibration file next to it
         fam = formats.detect(d, model_config(d), None)
         eng = Engine(d, format=fam.name, device=args.device, budget=args.budget, share=engine, adapter=n,
                      **_family_options(fam, {**options, "calibration": None}))
         others[n] = (eng, Batcher(eng, planners=args.planners, window_ms=args.batch_window_ms,
-                                  gather_ms=args.gather_ms))
+                                  gather_ms=args.gather_ms, **round_options))
     freeze_heap()
     if fronts is not None:
         return frontend.serve(batcher, fronts, admission)
@@ -294,10 +302,12 @@ def add_parser(sub) -> None:
     s.add_argument("--no-cuda-graphs", action="store_true", help="run every request eagerly")
     s.add_argument("--batch-invariant", action="store_true",
                    help="batch-invariant products: every request gets the same bits at any load (slower)")
-    s.add_argument("--quantize", default=None, choices=["fp8", "int8"],
+    s.add_argument("--attention-backend", choices=["auto", "triton", "cute"], default=None,
+                   help="attention backend (default FLIDE_ATTENTION_BACKEND or triton)")
+    s.add_argument("--quantize", default=None, choices=["fp8", "int8", "nvfp4", "fp4"],
                    help="decoder weights in 8 bits with per-row scales, inputs scaled per token: fp8 (compute capability "
                         "8.9+) or int8 (8.0+); on a Mac, int8 is 8-bit weights in groups of 64; changes the numbers a "
-                        "little")
+                        "little. nvfp4/fp4 loads packed Qwen3.5 MoE experts on SM120")
     s.add_argument("--tp", type=int, default=1,
                    help="tensor parallel over this many GPUs, --device and the ones after it (Qwen2, Qwen3, Qwen3.5 and "
                         "Gemma 4 dense models)")
@@ -308,6 +318,8 @@ def add_parser(sub) -> None:
     s.add_argument("--route-slack", type=_nonnegative_int, default=8,
                    help="with --replicas: send a request to the replica that served the start of its state unless "
                         "that one holds this many more requests in flight than the least busy")
+    s.add_argument("--max-batch-tokens", type=_positive_int, default=None,
+                   help="set both the online round limit and micro-batch budget")
     s.add_argument("--budget", type=_positive_int, default=None,
                    help="tokens per micro-batch (default 65536, or 16384 on a card of 24 GB or less)")
     s.add_argument("--max-branch-tokens", type=int, default=None)
@@ -344,7 +356,7 @@ def add_parser(sub) -> None:
     s.add_argument("--gather-ms", type=float, default=None,
                    help="wait up to this long for requests still being planned to join a round (default 2)")
     s.add_argument("--api-key", default=None,
-                   help="require 'Authorization: Bearer KEY' on every route but /health (or set FLIDE_API_KEY)")
+                   help="require 'Authorization: Bearer KEY' on all routes (FLIDE_PUBLIC_HEALTH=1 exempts /health) (or set FLIDE_API_KEY)")
     s.add_argument("--no-meta", action="store_true", help="answers without the family's metadata and timings")
     s.add_argument("--host", default="0.0.0.0")
     s.add_argument("--port", type=int, default=8000)

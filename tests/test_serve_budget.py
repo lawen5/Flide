@@ -53,12 +53,39 @@ class ServeBudgetTests(unittest.TestCase):
                     self.parse("--budget", value)
                 self.assertEqual(error.exception.code, 2)
 
-    def test_no_second_budget_option(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as error:
-                self.parse("--max-batch-tokens", "102400")
-        self.assertEqual(error.exception.code, 2)
+    def test_conflicting_budgets(self):
+        args = self.parse("--budget", "1024", "--max-batch-tokens", "2048")
+        with patch("flide.runtime.engine.resolve_model", return_value="m"), \
+                patch("flide.runtime.engine.model_config"), patch("flide.formats.detect", return_value=_Family):
+            with self.assertRaisesRegex(SystemExit, "must agree"):
+                serve.run(args)
 
+    def test_one_budget_reaches_both_engine_and_batcher(self):
+        for explicit in (16384, 65536, 204800):
+            with self.subTest(explicit=explicit), contextlib.ExitStack() as stack:
+                options = ["--max-batch-tokens", str(explicit)]
+                args = self.parse(*options)
+                expected = explicit
+                stack.enter_context(patch("flide.runtime.engine.resolve_model", return_value="m"))
+                stack.enter_context(patch("flide.runtime.engine.model_config"))
+                stack.enter_context(patch("flide.formats.detect", return_value=_Family))
+                engine = stack.enter_context(patch("flide.runtime.engine.Engine"))
+                batcher = stack.enter_context(patch("flide.runtime.online.Batcher"))
+                stack.enter_context(patch("flide.api.server.create_app"))
+                stack.enter_context(patch("flide.api.serve.freeze_heap"))
+                http_server = stack.enter_context(patch("uvicorn.run"))
+                serve.run(args)
+                self.assertEqual(engine.call_args.kwargs["budget"], expected)
+                self.assertEqual(batcher.call_args.args[0], engine.return_value)
+                self.assertEqual(batcher.call_args.kwargs["max_round_tokens"], expected)
+                http_server.assert_called_once()
+
+    def test_nonpositive_batch_budgets_are_rejected(self):
+        for value in ("0", "-1"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    self.parse("--max-batch-tokens", value)
+                self.assertEqual(error.exception.code, 2)
 
 if __name__ == "__main__":
     unittest.main()

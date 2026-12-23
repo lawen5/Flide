@@ -76,6 +76,11 @@ def quantize_tokens(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 def swiglu_quantize(gu: torch.Tensor, n: int) -> tuple[torch.Tensor, torch.Tensor]:
     """quantize_tokens(swiglu(gu, n)) in one pass over gu [M, 2n], n <= FUSE_MAX: the activation rounded to gu's dtype
     as swiglu writes it, then scaled per token, so the float8 rows and scales are the same bits."""
+    from .fp8_fusion import swiglu_quant
+
+    fused = swiglu_quant(gu, n)
+    if fused is not None:
+        return fused
     M = gu.shape[0]
     q = torch.empty(M, n, device=gu.device, dtype=FP8)
     s = torch.empty(M, 1, device=gu.device, dtype=torch.float32)

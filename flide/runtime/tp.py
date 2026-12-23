@@ -136,10 +136,11 @@ def _init(rank: int, size: int, port: int, device: torch.device) -> None:
 
 
 def _worker(rank, size, port, model_type, model_dir, device, dtype, options, batch_invariant, conn,
-            experimental_prefix_tree=False, session_mark_dtype="fp32"):
+            experimental_prefix_tree=False, session_mark_dtype="fp32", attention_backend="triton"):
     settings.batch_invariant = batch_invariant
     settings.experimental_prefix_tree = experimental_prefix_tree
     settings.session_mark_dtype = session_mark_dtype
+    settings.attention_backend = attention_backend
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s tp{rank} %(name)s %(message)s")
     launcher.install()
     kcache.seed()
@@ -227,7 +228,7 @@ def launch(
         a, b = ctx.Pipe()
         p = ctx.Process(target=_worker, args=(r, size, port, model_type, model_dir, f"cuda:{first + r}", dtype, options,
                                              settings.batch_invariant, b, bool(experimental_prefix_tree),
-                                             session_mark_dtype), daemon=True)
+                                             session_mark_dtype, settings.attention_backend), daemon=True)
         p.start()
         conns.append(a)
         procs.append(p)

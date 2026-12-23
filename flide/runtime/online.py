@@ -249,9 +249,15 @@ class Batcher:
     def cancel_forward(self, future: cf.Future) -> None:
         future.cancel()
 
-    def stats(self) -> dict:
+    def stats(self, *, memory_details: bool = False) -> dict:
         """What this batcher has served since start, and where the GPU thread's time went."""
-        return {"rounds": self.rounds, "requests": self.requests, "planning": self._planning,
+        from .diagnostics import diagnostics
+
+        return {"limits": {"max_batch_tokens": self.max_round_tokens,
+                           "engine_microbatch_tokens": self.engine.budget,
+                           "max_request_tokens": getattr(getattr(self.engine, "format", None), "max_request_tokens", None)},
+                **diagnostics(self.engine, memory_details=memory_details),
+                "rounds": self.rounds, "requests": self.requests, "planning": self._planning,
                 "queue_s": round(self.queue_s, 3), "forward_s": round(self.forward_s, 3),
                 "max_round": self.max_round, "avg_round": round(self.requests / self.rounds, 2) if self.rounds else 0.0,
                 "streams": streams.stats() if (streams := getattr(self.engine, "streams", None)) is not None else None}
@@ -339,15 +345,17 @@ class Batcher:
             platform.set_device(self.engine.device)
         elif getattr(device, "type", None) == "cuda":   # an engine on another device (mlx) runs its own way
             torch.cuda.set_device(device)
-        inflight = None   # (items, launched round, start): queued on the GPU, outputs not yet collected
+        # CUDA copies have completion events. One collector retires rounds in order,
+        # with at most one additional launch in flight. Other platforms collect inline.
+        collector = None
+        if platform is None and getattr(device, "type", None) == "cuda":
+            collector = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="flide-collect",
+                                              initializer=torch.cuda.set_device, initargs=(device,))
+        retiring = None
         while True:
-            wait = inflight is None
-            items = self._take_ordered(wait) if self.ordered else self._take(wait)
+            items = self._take_ordered(wait=True) if self.ordered else self._take(wait=True)
             items = [item for item in items if item.future.set_running_or_notify_cancel()]
             if not items:
-                if inflight is not None:
-                    self._deliver(*inflight)
-                    inflight = None
                 continue
             t0 = time.perf_counter()
             try:
@@ -356,11 +364,14 @@ class Batcher:
                 log.exception("round of %d requests failed", len(items))
                 for it in items:
                     it.future.set_exception(exc)
-                launched = None
-            # the next round is on the GPU behind this one: now wait for the previous round's outputs
-            if inflight is not None:
-                self._deliver(*inflight)
-            inflight = (items, launched, t0) if launched is not None else None
+                continue
+            if collector is None:
+                self._deliver(items, launched, t0)
+            else:
+                if retiring is not None:
+                    retiring.result()
+                retiring = collector.submit(self._deliver, items, launched, t0)
+            del items, launched
 
     def _deliver(self, items, launched, t0):
         try:

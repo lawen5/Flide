@@ -281,6 +281,13 @@ def follow_ups(engine, rows, statuses, plans, outputs, plan_args) -> tuple[int, 
             plans[i], outputs[i] = p, o
 
 
+def _backbone_options(quantize):
+    options = {"quantize": quantize}
+    if quantize in ("nvfp4", "fp4"):
+        options["cuda_graphs"] = False
+    return options
+
+
 def run_streamed(args, rows, total, name, model_dir, format_args, plan_args, out, log, append: bool = False) -> dict:
     """Plan, forward and finish overlapped: the planning pool starts before the model loads and keeps up to
     --max-pending rows ahead (two blocks by default), the GPU takes the rows block by block as soon as a block is
@@ -292,9 +299,11 @@ def run_streamed(args, rows, total, name, model_dir, format_args, plan_args, out
     it, pool = plan_iter(rows, name, model_dir, args.workers, format_args, plan_args, ahead=ahead)
     t0 = time.perf_counter()
     engine = Engine(model_dir, format=name, device=args.device, dtype=args.dtype, budget=args.budget,
+                    attention_backend=args.attention_backend,
                     session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
                     prefill_chunk=args.prefill_chunk,
-                    backbone_options={"quantize": args.quantize}, capture=False, batch_invariant=args.batch_invariant,
+                    backbone_options=_backbone_options(args.quantize),
+                    capture=False, batch_invariant=args.batch_invariant,
                     **format_args)
     t_load = time.perf_counter() - t0
     # the kernels of the packed path, and the autotuner picks the kernel bundle holds, before the blocks are timed:
@@ -453,9 +462,11 @@ def run(args) -> None:
 
     t0 = time.perf_counter()
     engine = Engine(model_dir, format=name, device=args.device, dtype=args.dtype, budget=args.budget,
+                    attention_backend=args.attention_backend,
                     session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
                     prefill_chunk=args.prefill_chunk,
-                    backbone_options={"quantize": args.quantize}, batch_invariant=args.batch_invariant, **format_args)
+                    backbone_options=_backbone_options(args.quantize),
+                    batch_invariant=args.batch_invariant, **format_args)
     t_load = time.perf_counter() - t0
     log(f"model loaded in {t_load:.1f}s")
     outputs, stats = engine.run_plans(plans, log_fn=log, warmup=args.warmup)
@@ -677,9 +688,11 @@ def add_parser(sub) -> None:
                    "device of a platform a package registers as NAME")
     p.add_argument("--batch-invariant", action="store_true",
                    help="batch-invariant products: every request gets the same bits whatever it is batched with")
-    p.add_argument("--quantize", default=None, choices=["fp8", "int8"],
+    p.add_argument("--attention-backend", choices=["auto", "triton", "cute"], default=None,
+                   help="attention backend (default FLIDE_ATTENTION_BACKEND or triton)")
+    p.add_argument("--quantize", default=None, choices=["fp8", "int8", "nvfp4", "fp4"],
                    help="decoder weights in 8 bits with per-row scales, inputs scaled per token: fp8 (compute capability "
-                        "8.9+) or int8 (8.0+)")
+                        "8.9+) or int8 (8.0+). nvfp4/fp4 loads packed Qwen3.5 MoE experts on SM120")
     p.add_argument("--warmup", type=int, default=0, help="micro-batches run once before the timed forward")
     p.add_argument("--stream-block", type=int, default=20000,
                    help="rows per GPU block while planning continues (0: plan everything, then forward, then finish)")

@@ -3,7 +3,7 @@ every question yes.
 
     python tests/test_serve_auth.py
 
-With a key, every route but /health needs `Authorization: Bearer KEY` (401 otherwise, with WWW-Authenticate and the
+With a key, every route needs `Authorization: Bearer KEY` (401 otherwise, with WWW-Authenticate and the
 request id header); without one nothing changes. The key also comes from FLIDE_API_KEY, as `serve` hands it to
 its front-end processes. `with_meta=False` (FLIDE_NO_META) leaves the family's metadata out of every answer.
 """
@@ -87,7 +87,7 @@ def main():
 
     keyed = create_app(_Engine(), model_name="m", api_key=KEY)
     status, _, _ = call(keyed, "GET", "/health")
-    check("key: /health needs none", status == 200, status)
+    check("key: /health protected by default", status == 401, status)
     for path, method, body_ in (("/v1/models", "GET", None), ("/v1/systemone", "POST", BODY), ("/stats", "GET", None)):
         status, headers, body = call(keyed, method, path, body_)
         check(f"key: {path} without it is 401", status == 401 and headers.get("www-authenticate") == "Bearer"

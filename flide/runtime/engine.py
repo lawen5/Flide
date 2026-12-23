@@ -284,7 +284,8 @@ class Engine:
                  session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
                  adapters=None, share: "Engine | None" = None, adapter: str | None = None, prefill_chunk: int = 0,
                  stream_cache_gb: float = 2.0,
-                 experimental_prefix_tree: bool = False, session_mark_dtype: str = "fp32", **format_options):
+                 experimental_prefix_tree: bool = False, session_mark_dtype: str = "fp32",
+                 attention_backend: str | None = None, **format_options):
         """`device`: cuda:N (default cuda:0); "mlx", the default on a Mac, is the MLX engine (`__new__`); NAME:N, the
         device of the platform a package registers as NAME (`platforms`), which loads the backbone.
         `batch_invariant`: the batch-invariant products for every engine of the process (`settings`). `adapters`:
@@ -301,6 +302,10 @@ class Engine:
             self.platform.validate_runtime(batch_invariant=batch_invariant, adapters=adapters,
                                            prefill_chunk=prefill_chunk, session_cache_gb=session_cache_gb, share=share)
         kernels = self.platform is None   # the kernel bundles and launcher of the GPUs flide runs itself
+        if kernels and (attention_backend is not None or settings.attention_backend != "triton"):
+            from ..kernels.attention_backends import configure
+
+            configure(attention_backend)
         if prefill_chunk < 0 or prefill_chunk % 64:
             raise ValueError(f"prefill_chunk {prefill_chunk}: a multiple of 64 tokens, or 0 to run prefixes whole")
         self.prefill_chunk = prefill_chunk
@@ -353,7 +358,13 @@ class Engine:
             raise ValueError(f"{self.model_dir}: its config.json names no model_type, so no backbone reads it")
         if self.platform is None:
             backbones.get(config.model_type)   # a model type no backbone runs is refused before the family loads it
-            refuse_quantization(config, self.model_dir)
+            if (backbone_options or {}).get("quantize") in ("nvfp4", "fp4"):
+                if config.model_type not in ("qwen3_5_moe", "qwen3_5_moe_text") or adapters is not None:
+                    raise ValueError("NVFP4 requires Qwen3.5 MoE without adapters")
+                if int(backbone_options.get("tp") or 1) > 1:
+                    raise ValueError("NVFP4 requires a single GPU")
+            else:
+                refuse_quantization(config, self.model_dir)
         refuse_length_rope(config)
         if family.backbones and config.model_type not in family.backbones:
             raise ValueError(f"format {family.name!r} runs on {family.backbones}, {self.model_dir} is {config.model_type}")
@@ -465,6 +476,7 @@ class Engine:
         if int8:
             self._quantize_int8()
         graphs = getattr(self.backbone, "request_graphs", lambda: None)()
+        self._diagnostic_graphs = graphs
         if kernels:
             kcache.tune()
         limit = None if capture is True else capture
@@ -668,6 +680,10 @@ class Engine:
                 outs, stats = self.run_plans([g[0] for g in groups], budget=budget, log_fn=log_fn,
                                              warmup=warmup, _merge=False)
                 return split(outs, groups, len(plans)), stats
+        return self._launch_packed(plans, budget, log_fn, warmup)(sync_device=True)
+
+    def _launch_packed(self, plans, budget=None, log_fn=None, warmup=0):
+        """Queue the final host copy without waiting for it on the serving thread."""
         budget = budget or self.budget
         self._lend(plans)
         plans = [_rooted(p) for p in plans]
@@ -788,14 +804,19 @@ class Engine:
                 pending = item
                 if log_fn and n % step == 0:
                     log_fn(f"forward {n} micro-batches, {(done + chunks[0]) / max(tokens, 1):.0%} of tokens")
-            if pending is not None:
-                collect(pending)
         finally:
             if self.sessions is not None:
                 self.sessions.unpin()
-        synchronize(self.backbone.device)
-        stats = {"tokens": done + chunks[0], "micro_batches": n, "forward_s": time.perf_counter() - t_start}
-        return outputs, stats
+
+        def finish(*, sync_device=False):
+            if pending is not None:
+                collect(pending)
+            if sync_device:
+                synchronize(self.backbone.device)
+            stats = {"tokens": done + chunks[0], "micro_batches": n, "forward_s": time.perf_counter() - t_start}
+            return outputs, stats
+
+        return finish
 
     def _kept(self, head) -> bool:
         return head is not None and getattr(self.heads[head], "on_device", False)
@@ -1990,6 +2011,12 @@ class Engine:
                 outs[i] = self.run_plans([plans[i]])[0][0]
         elif rest:
             before = self._inside_counts()
+            if mode == "batch" and self.platform is None:
+                finish = self._launch_packed([plans[i] for i in rest])
+                path = self._inside_path(before)
+                for i in rest:
+                    paths[i] = path
+                return outs, paths, copies, merged, (rest, finish)
             packed, _ = self.run_plans([plans[i] for i in rest])
             path = self._inside_path(before)
             for i, br in zip(rest, packed):
@@ -2027,7 +2054,12 @@ class Engine:
             for i, out in launched.live.items():
                 outs[i], paths[i] = out, launched.ways[i]
             return outs, paths
-        outs, paths, copies, merged = launched
+        outs, paths, copies, merged = launched[:4]
+        if len(launched) == 5:
+            indices, finish = launched[4]
+            packed, _ = finish()
+            for i, br in zip(indices, packed):
+                outs[i] = br
         if copies is not None:
             host, done, counts = copies
             if done is not None:

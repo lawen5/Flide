@@ -38,4 +38,12 @@ def validate_prefix_tree_options(
         )
     return mark_dtype
 
+# Optional backend; unsupported inputs always keep the generic Triton implementation.
+attention_backend = os.environ.get("FLIDE_ATTENTION_BACKEND", "triton")
+
+# Automatic CuTe pointwise FP8 fusion; fixed before loading and graph capture.
+fp8_fusion = os.environ.get("FLIDE_FP8_FUSION", "auto")
+if fp8_fusion not in ("auto", "off", "swiglu"):
+    raise ValueError("FLIDE_FP8_FUSION must be auto, off or swiglu")
+
 # SPDX-License-Identifier: Apache-2.0

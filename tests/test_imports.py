@@ -56,7 +56,7 @@ def test_functions_import_no_standard_library_nor_what_the_module_has():
     branch importing `blank, build` after the `direct` branch's import of `build` had moved to the top)."""
     bad = []
     for f in sorted((ROOT / "flide").rglob("*.py")) + sorted((ROOT / "plugins").rglob("*.py")):
-        if "fla" in f.parts:   # vendored as published
+        if "fla" in f.parts or "vendor" in f.parts:   # vendored as published
             continue
         tree = ast.parse(f.read_text())
         top = set()
@@ -86,7 +86,7 @@ def test_no_function_reads_a_module_import_it_binds_later():
     own binding fails (UnboundLocalError), as Qwen3.5's load did when its `quant` import moved to the top."""
     bad = []
     for f in sorted((ROOT / "flide").rglob("*.py")) + sorted((ROOT / "plugins").rglob("*.py")):
-        if "fla" in f.parts:
+        if "fla" in f.parts or "vendor" in f.parts:
             continue
         tree = ast.parse(f.read_text())
         top = {name for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom)) for name, _ in _bound(node)}

@@ -115,10 +115,11 @@ class Engine:
                  session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
                  adapters=None, share=None, adapter: str | None = None, prefill_chunk: int = 0,
                  stream_cache_gb: float = 2.0, experimental_prefix_tree: bool = False, session_mark_dtype: str = "fp32",
-                 **format_options):
+                 attention_backend: str | None = None, **format_options):
         # stream_cache_gb: the CUDA engine's room for live streams, which a Mac does not run (refused per request);
         # session_mark_dtype: the prefix tree's save points, with the tree refused here
         refused = [what for on, what in (
+            (attention_backend is not None, "--attention-backend"),
             (batch_invariant, "--batch-invariant"), (adapters is not None or share is not None, "LoRA adapters"),
             (session_cache_gb == "auto" or (session_cache_gb or 0) > 0, "the session cache"),
             (int((backbone_options or {}).get("tp", 1) or 1) > 1, "tensor parallel"),

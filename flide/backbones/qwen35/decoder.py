@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import re
+from typing import Any, Sequence
 
 import numpy as np
 import torch
@@ -36,7 +37,7 @@ from ..pack import PackedBatch
 from ..base import Backbone, norm_eps, stamp_eps
 from ...kernels import attention as attn_kernel, fp8, fp8_block, gdn, int8, int8 as i8
 from ...kernels.fp8 import mm
-from .ops import add_rms, ffn, final_norm, gated_rms, last_qkv, lerp, merge, qk_norm_rope, rms, rows_ranges, swiglu
+from .ops import add_rms, ffn, ffn_add_rms, final_norm, gated_rms, last_qkv, lerp, merge, qk_norm_rope, rms, rows_ranges
 from .ops import gate as gate_out
 from ..parallel import split
 from ..load import blank, build, holds_vision, load_into, part, read_whole
@@ -236,6 +237,13 @@ class Qwen35(Backbone):
         n1 = self.layers[nxt].input_layernorm
         return h, rms(h, n1.weight, norm_eps(n1), self.xdtype)
 
+    def ffn_next(self, w, x, h, nxt: int | None, start=None):
+        """Fuse a plain MoE-to-next-layer transition; keep midloop and final handling."""
+        if start is not None or nxt is None or self.float32_residual:
+            return self.next_input(h, ffn(w, x), nxt, start)
+        norm = self.layers[nxt].input_layernorm
+        return ffn_add_rms(w, x, h, norm.weight, norm_eps(norm))
+
     @classmethod
     def load(cls, model_dir: str, device: str = "cuda:0", dtype: str = "bfloat16", vision: bool | None = None,
              loader: str = "direct", quantize: str | None = None, tp: tuple[int, int] | None = None,
@@ -251,20 +259,37 @@ class Qwen35(Backbone):
         they are read (flide/lora.py). `weights_prefix`: the checkpoint keeps the decoder's tensors under this name
         prefix, beside modules of its own (a decision checkpoint with its own encoders and heads); the direct loader
         reads them without it and leaves the other tensors out."""
+        if quantize not in ("fp4", "nvfp4"):
+            from ..load import check_checkpoint_quantization
+
+            check_checkpoint_quantization(model_dir)
         config = transformers.AutoConfig.from_pretrained(model_dir, local_files_only=True)
         quant_config = getattr(config, "quantization_config", None) or {}
         checkpoint_fp8 = quant_config.get("quant_method") == "fp8"
+        if checkpoint_fp8 and quantize in ("fp4", "nvfp4"):
+            raise ValueError("NVFP4 requires packed experts, got an FP8 checkpoint")
         if checkpoint_fp8:   # float8 weights as stored: read as they are, as Qwen4's are
             if tp is not None and tp[1] > 1:
                 raise NotImplementedError("Qwen3.5: a float8 checkpoint runs on one GPU; --tp reads 16-bit checkpoints")
             if quantize == "int8":
                 raise ValueError("Qwen3.5: a float8 checkpoint runs with --quantize fp8, not int8")
             quantize = "fp8"
-        quant.check(quantize, device, "qwen3_5")   # before any weight is read as float8 or int8
+        native_nvfp4 = quantize in ("fp4", "nvfp4")
+        if native_nvfp4:
+            from .nvfp4 import validate
+
+            validate(model_dir, device, dtype, loader, tp, options)
+            if merge_lora or weights_prefix:
+                raise ValueError("NVFP4 requires an unmerged Qwen3.5 checkpoint")
+            quantize = "nvfp4"
+        else:
+            quant.check(quantize, device, "qwen3_5")   # before any weight is read as float8 or int8
         if vision is None:
             vision = getattr(config, "vision_config", None) is not None and holds_vision(model_dir, loader) is not False
         archs = getattr(config, "architectures", None) or []
         moe = config.model_type.startswith(cls.MOE_TYPE)   # a mixture of experts in every layer (kernels/moe.py)
+        if native_nvfp4 and not moe:
+            raise ValueError("NVFP4 requires Qwen3.5 MoE")
         if moe and tp is not None:
             raise ValueError("Qwen3.5 MoE: no tensor parallelism yet")
         pre = cls.ARCH + ("Moe" if moe else "")
@@ -311,7 +336,14 @@ class Qwen35(Backbone):
         built = lean   # what build leaves on the meta device: the held tensors too, until the backbone reads them
         if held:
             built = lambda name, _q=lean: name.startswith(held) or (_q is not None and _q(name))
-        if loader == "none":
+        nvfp4_store, dtype_audit = None, None
+        if native_nvfp4:
+            from .nvfp4 import load
+
+            lean = lambda name: name.endswith((".experts.gate_up_proj", ".experts.down_proj"))
+            model = build(arch, cfg, torch.device(device), getattr(torch, dtype), lean=lean)
+            nvfp4_store, dtype_audit = load(model, model_dir, device, key_map, skip)
+        elif loader == "none":
             model = build(arch, cfg, torch.device(device), getattr(torch, dtype), lean=built)
             if lean_int8:   # zeros again in 16 bits where the checkpoint would be read
                 shapes = {n: p.shape for n, p in model.named_parameters() if lean(n)}
@@ -355,7 +387,8 @@ class Qwen35(Backbone):
         if quantize == "int8" and not store:   # 16 bits read (transformers, a mixture of experts): calibrate_int8
             quantize = None                    # quantizes from them
         bb = cls(model, quantize=quantize, fp8_store=(store, names) if store else None, tp=tp, tp_cut=cut,
-                 int8_reread=reread, **options)
+                 int8_reread=reread, nvfp4_store=(nvfp4_store, names) if nvfp4_store else None,
+                 dtype_audit=dtype_audit, **options)
         if held:
             bb._read_held(model_dir if loader != "none" else None, key_map)
         return bb
@@ -370,7 +403,8 @@ class Qwen35(Backbone):
 
     def __init__(self, causal_lm, cuda_graphs: bool = False, quantize: str | None = None, fp8_store=None,
                  tp: tuple[int, int] | None = None, float32_residual: bool = False, tp_cut: list | None = None,
-                 float32_vision: bool = False, int8_reread=None, share_vision: bool = False):
+                 float32_vision: bool = False, int8_reread=None, share_vision: bool = False,
+                 nvfp4_store=None, dtype_audit=None):
         """`float32_residual`: the residual stream stays in float32 between the layers; each norm rounds the input of
         the products that read it once, and the final norm's output stays in float32 (off by default). `tp_cut`: the
         parts the loader already cut the weights to (`_read_tp`). `float32_vision`: the vision tower in float32, its
@@ -403,7 +437,16 @@ class Qwen35(Backbone):
         if self.tp is not None:
             self.shard(*self.tp, cuts=tp_cut)
         self._prepare_fused()
-        if fp8_store is not None:
+        self.nvfp4 = nvfp4_store is not None
+        self.dtype_audit = dtype_audit
+        if nvfp4_store is not None:
+            store, names = nvfp4_store
+            for layer, w in zip(self.layers, self._w):
+                packed = store.pop(names[id(layer.mlp.experts)])
+                w.update(nvfp4=packed, experts=packed.w13, experts_down=packed.w2)
+            if store:
+                raise ValueError("Unused NVFP4 expert weights")
+        elif fp8_store is not None:
             self._fp8_from_store(*fp8_store, int8=quantize == "int8")
         elif quantize == "fp8":
             self.quantize_fp8()
@@ -1091,8 +1134,8 @@ class Qwen35(Backbone):
                 d = self._attention_fused(layer.self_attn, w, x, cos, sin, mask, b, i)
             n2 = layer.post_attention_layernorm
             h, x = add_rms(h, d, n2.weight, norm_eps(n2), self.xdtype)
-            d = ffn(w, x)
-            h, x = self.next_input(h, d, order[p + 1][0] if p + 1 < len(order) else None, start if end else None)
+            h, x = self.ffn_next(w, x, h, order[p + 1][0] if p + 1 < len(order) else None,
+                                 start if end else None)
             if i + 1 in b.reads:
                 out[i + 1] = h[b.reads[i + 1]]
         if FINAL in b.reads:
@@ -1241,7 +1284,11 @@ class Qwen35(Backbone):
             R = attn_kernel.block_ranges(r[:, 0], r[:, 1], r[:, 2], r[:, 3], cfg["BLOCK_M"], cfg["BLOCK_N"],
                                          exact=True, groups=b.attn_runs)
             k1 = b.ctx["meta"] if b.ctx is not None else tok
-            meta = b.cache["attn"] = ("triton", tok, R, cfg, k1, r.T)
+            from ...kernels.attention_backends import prepare_attention
+            attention_metadata = prepare_attention(
+                r.T, R, dtype=self.dtype, head_dim=hd,
+                kv_capacity=b.ctx["len"] if b.ctx is not None else None)
+            meta = b.cache["attn"] = (attention_metadata, tok, R, cfg, k1, r.T)
         return meta
 
     def _attention_fused(self, m, w, x, cos, sin, mask, b: PackedBatch | None = None, i: int = -1, rows=None):
@@ -1265,7 +1312,8 @@ class Qwen35(Backbone):
             q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, norm_eps(m.q_norm))
             tq = tok
         if b is None or b.ctx is None:
-            o = attn_kernel.attention(q, k, v, k, v, tq, tok, tok, R, m.scaling, 0, cfg, qranges=qr)
+            o = attn_kernel.attention(q, k, v, k, v, tq, tok, tok, R, m.scaling, 0, cfg, qranges=qr,
+                                      backend_metadata=mask[0] if rows is None else None)
             return mm(gate_out(o, gate), w["o"])
         # prefix keys and values from the context buffer: saved ones for resumed jobs, the stream's for the rest
         C, Tp = b.ctx, b.n_prefix_tokens
@@ -1278,7 +1326,8 @@ class Qwen35(Backbone):
             K0, V0 = entry.kv[i]
             Kc[c0: c0 + start].copy_(K0[:start])
             Vc[c0: c0 + start].copy_(V0[:start])
-        o = attn_kernel.attention(q, Kc, Vc, k, v, tq, k1, tok, R, m.scaling, 0, cfg, qranges=qr)
+        o = attn_kernel.attention(q, Kc, Vc, k, v, tq, k1, tok, R, m.scaling, 0, cfg, qranges=qr,
+                                  backend_metadata=mask[0] if rows is None else None)
         for j in b.marks:
             c0, P = C["start"][j], C["P"][j]
             b.saved.setdefault(j, {"states": {}, "kv": {}})["kv"][i] = (Kc[c0: c0 + P].clone(), Vc[c0: c0 + P].clone())
