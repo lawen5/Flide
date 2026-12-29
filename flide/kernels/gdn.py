@@ -210,6 +210,8 @@ def _checkpoint_windows(P, WINDOW, SAVED, CONV, WRITES, HT, STATES, T, sx, TABLE
     n, tile = tl.program_id(0), tl.program_id(1)
     win = tl.load(WRITES + n * 3)
     slot = tl.load(WRITES + n * 3 + 2).to(tl.int64)
+    if slot < 0:  # Inactive or terminal stream in a fixed-size replay.
+        return
     if TABLE is not None:
         slot = tl.load(TABLE + slot).to(tl.int64)
     x = tile * BLOCK + tl.arange(0, BLOCK)

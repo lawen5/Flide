@@ -56,6 +56,7 @@ from ..parallel import capture_mode, capturing, world
 from ... import settings
 from ..base import FlatGraphs, capture_progress, norm_eps
 from ...states import Views
+from .live import LiveTable
 from .ops import add_rms, final_norm, last_qkv, qk_norm_rope, rms, rows_ranges
 from .ops import gate as gate_out
 from ...kernels.attention_tree import attention_tree
@@ -283,22 +284,8 @@ class RequestGraphs(FlatGraphs):
         self.K, self.V, self.conv, self.S = {}, {}, {}, {}
         self.conv_mark, self.S_mark = {}, {}    # the state at the end of segment A of a three-segment continuation
         self.conv_mark2, self.S_mark2 = {}, {}  # and at the end of A1, one stride before it
-        for i, layer in enumerate(bb.layers):
-            if bb.layer_types[i] == "linear_attention":
-                m = layer.linear_attn
-                kd, vd = m.key_dim, m.value_dim
-                W = m.conv1d.weight.shape[-1]
-                self.conv[i] = [torch.zeros(1, n, W, device=dev, dtype=dt) for n in (kd, kd, vd)]
-                self.S[i] = torch.zeros(1, m.num_v_heads, m.head_k_dim, m.head_v_dim, device=dev, dtype=torch.float32)
-                self.conv_mark[i] = [torch.zeros_like(c) for c in self.conv[i]]
-                self.S_mark[i] = torch.zeros_like(self.S[i])
-                self.conv_mark2[i] = [torch.zeros_like(c) for c in self.conv[i]]
-                self.S_mark2[i] = torch.zeros_like(self.S[i])
-            else:
-                nkv = bb._w[i]["heads"][1]
-                # slot kmax takes the writes of padding tokens
-                self.K[i] = torch.zeros(kmax + 1, nkv, hd, device=dev, dtype=dt)
-                self.V[i] = torch.zeros(kmax + 1, nkv, hd, device=dev, dtype=dt)
+        self.live = None
+        self.graph_plan = None
         nflat = max(_flat_layout(FLAT_LADDER[-1])["size"], _flat_layout(FLAT_LADDER[-1], True)["size"])
         self.flat_in = torch.zeros(nflat, dtype=torch.int32, device=dev)
         self.host_flat = torch.zeros(nflat, dtype=torch.int32, pin_memory=True)
@@ -316,6 +303,34 @@ class RequestGraphs(FlatGraphs):
         self.pool = torch.cuda.graph_pool_handle()
         self.graphs: dict[tuple, torch.cuda.CUDAGraph] = {}
         self.failed: set[tuple] = set()
+
+    def _sequence_buffers(self):
+        """Flat, paged live and tree graphs do not own a separate continuation history."""
+        if self.K or self.S:
+            return
+        bb, dev, dt, kmax, hd = self.bb, self.device, self.dtype, self.kmax, self.bb.config.head_dim
+        # Publish together so an interrupted allocation cannot leave a partial history.
+        K, V, conv, S = {}, {}, {}, {}
+        conv_mark, S_mark, conv_mark2, S_mark2 = {}, {}, {}, {}
+        for i, layer in enumerate(bb.layers):
+            if bb.layer_types[i] == "linear_attention":
+                m = layer.linear_attn
+                kd, vd = m.key_dim, m.value_dim
+                W = m.conv1d.weight.shape[-1]
+                conv[i] = [torch.zeros(1, n, W, device=dev, dtype=dt) for n in (kd, kd, vd)]
+                S[i] = torch.zeros(1, m.num_v_heads, m.head_k_dim, m.head_v_dim, device=dev, dtype=torch.float32)
+                conv_mark[i] = [torch.zeros_like(c) for c in conv[i]]
+                S_mark[i] = torch.zeros_like(S[i])
+                conv_mark2[i] = [torch.zeros_like(c) for c in conv[i]]
+                S_mark2[i] = torch.zeros_like(S[i])
+            else:
+                nkv = bb._w[i]["heads"][1]
+                # slot kmax takes the writes of padding tokens
+                K[i] = torch.zeros(kmax + 1, nkv, hd, device=dev, dtype=dt)
+                V[i] = torch.zeros(kmax + 1, nkv, hd, device=dev, dtype=dt)
+        self.K, self.V, self.conv, self.S = K, V, conv, S
+        self.conv_mark, self.S_mark = conv_mark, S_mark
+        self.conv_mark2, self.S_mark2 = conv_mark2, S_mark2
 
     # ---- what fits ----------------------------------------------------------------------------
 
@@ -465,7 +480,7 @@ class RequestGraphs(FlatGraphs):
             self.sess = sb
         return self.sess
 
-    def _flat(self, T: int, sess: bool = False, whole: bool = False):
+    def _flat(self, T: int, sess: bool = False, whole: bool = False, live=None):
         """Flat graph body: the round staged by `_stage_flat` (prefixes, branches, padding in one stream of T tokens).
         Leaves the final-norm hidden state at every read in `out_flat`, or with `whole` (a round of one request) at
         every token of the stream in `out_whole`. Session flat graphs (`sess`, staged by `_stage_sflat`) run prefixes
@@ -488,10 +503,14 @@ class RequestGraphs(FlatGraphs):
         from ...kernels.attention_backends import prepare_attention
         attention_metadata = (prepare_attention(
             r, R, dtype=self.dtype, head_dim=bb.config.head_dim,
-            kv_capacity=SESSION_CTX if sess else None) if not whole else None)
+            kv_capacity=SESSION_CTX if sess else None) if not whole and live is None else None)
         src = f["src"].view(3, T)
         slots = (f["cu"], f["chunks"].view(C, 2), (P // 3, P // 3, P // 3) if sess else (P,), f["h0"])
-        if sess:
+        if live is not None:
+            from ...kernels.kv_write import live_slots, store_cache
+
+            live_slots(live.table, f["job"], f["pos"], live.slots[:T], live.pool.rows)
+        elif sess:
             sb = self._session_buffers()
             ctx_meta = (sb["meta"][0], sb["meta"][1], sb["meta"][2])
             ctx_idx = f["ctx"].long()
@@ -511,7 +530,7 @@ class RequestGraphs(FlatGraphs):
             w = bb._w[i]
             if bb.layer_types[i] == "linear_attention":
                 # a whole round is one sequence: its outputs after the recurrence, over every chunk at once (split)
-                d = self._gdn_flat(layer.linear_attn, w, x, src, slots, i, f if sess else None, split=whole)
+                d = self._gdn_flat(layer.linear_attn, w, x, src, slots, i, f if sess else None, split=whole, live=live)
             else:
                 m = layer.self_attn
                 if i == top:   # queries at the reads only
@@ -522,7 +541,13 @@ class RequestGraphs(FlatGraphs):
                     q, gate, k, v = self._qkv(m, w, x)
                     q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, norm_eps(m.q_norm))
                     Rq, rq, tq = R, r, tok
-                if sess:   # prefix keys into the context buffer, after the saved ones; branches read both
+                if live is not None:
+                    kp, vp = live.pool.kv[i]
+                    store_cache(k, v, kp, vp, live.slots[:T], 0, None)
+                    o = attn_kernel.attention(q, kp, vp, k, v, tq, tok, tok, Rq, m.scaling, 0, self.attn_cfg,
+                                              qranges=rq, block_table=live.table, cache_page=live.pool.rows,
+                                              live_spans=1)
+                elif sess:   # prefix keys into the context buffer, after the saved ones; branches read both
                     Kc, Vc = sb["K"][i], sb["V"][i]
                     Kc.index_copy_(0, ctx_idx, k)
                     Vc.index_copy_(0, ctx_idx, v)
@@ -542,7 +567,7 @@ class RequestGraphs(FlatGraphs):
         else:
             self.out_flat[: reads.shape[0]].copy_(final_norm(lm.norm, h if top >= 0 else h[reads]))
 
-    def _gdn_flat(self, m, w, x, src, slots, i: int = -1, sess=None, split: bool = False):
+    def _gdn_flat(self, m, w, x, src, slots, i: int = -1, sess=None, split: bool = False, live=None):
         T = x.shape[0]
         kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
         cd = 2 * kd + vd
@@ -551,14 +576,22 @@ class RequestGraphs(FlatGraphs):
             profile.peak("gdn_projection", p)
         z = p[:, cd: cd + vd]
         a, beta = gdn.gates(p, nv)
-        sb = self.sess if sess is not None else None
-        q, k, v = gdn.conv(p, w["conv"], src, kd, vd, saved=None if sb is None else sb["conv"][i],
-                           l2norm_heads=m.head_k_dim)
+        sb = self.sess if sess is not None and live is None else None
+        table = checkpoint = states = conv = None
+        if live is not None:
+            table = live.mapping[live.pool.layers[i]]
+            states, conv = live.pool._states[i], live.pool._conv[i]
+            checkpoint = (states, live.dest)
+        elif sb is not None:
+            states, conv = sb["S"][i], sb["conv"][i]
+        q, k, v = gdn.conv(p, w["conv"], src, kd, vd, saved=conv, table=table, l2norm_heads=m.head_k_dim)
         cu, chunks, levels, h0 = slots
         o, ht = gdn.flat(q.view(1, T, m.num_k_heads, m.head_k_dim), k.view(1, T, m.num_k_heads, m.head_k_dim),
                          v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias, cu, chunks, levels, h0,
-                         resume=None if sb is None else sb["S"][i],
-                         resume_idx=None if sb is None else sess["resume"], split=split)
+                         resume=states, resume_idx=None if sess is None else sess["resume"], split=split,
+                         indexed=live is not None, table=table, checkpoint=checkpoint)
+        if live is not None:
+            gdn.save_checkpoints(p, sess["snapconv"], conv, conv, live.windows, None, states, table)
         if profile:
             profile.peak("gdn_states", ht)
         if sb is not None:   # the state and the last four convolution inputs at both save points
@@ -819,6 +852,8 @@ class RequestGraphs(FlatGraphs):
                 self.out_whole = torch.zeros(FLAT_LADDER[-1], self.out_flat.shape[1], device=self.device,
                                              dtype=self.out_flat.dtype)
             return lambda: self._flat(shape[1], whole=True)
+        if shape[0] == "live":
+            return lambda: self._flat(shape[1], sess=True, live=self.live)
         if shape[0] == "sflat":
             return lambda: self._flat(shape[1], sess=True)
         if shape[0] in ("tree", "mtree"):
@@ -842,8 +877,10 @@ class RequestGraphs(FlatGraphs):
             return False
         if shape[0] in ("tree", "mtree"):
             return self.capture_tree_rung(shape[1], media=shape[0] == "mtree")
-        body = self._body(shape)
         try:
+            if shape[0] in ("branch", "cont", "cont2", "cont3", "seq", "mseq"):
+                self._sequence_buffers()
+            body = self._body(shape)
             self.P.fill_(64 if shape[0] in ("branch", "cont", "cont2", "cont3") else shape[1])
             self.pos_start.fill_(64)
             self.lens.fill_(1)
@@ -852,11 +889,13 @@ class RequestGraphs(FlatGraphs):
             if shape[0] in ("flat", "flatw", "flats"):   # a valid round: one sequence of every token
                 self._stage_flat([(list(range(shape[1])), [])], shape[1])
                 torch.cuda.synchronize()
-            if shape[0] == "sflat":
-                self._stage_sflat([(list(range(shape[1])), [], None, 0, None)], shape[1])
+            if shape[0] in ("sflat", "live"):
+                self._stage_sflat([(list(range(shape[1])), [], None, 0, None)], shape[1],
+                                  targets=[None] if shape[0] == "live" else None)
                 torch.cuda.synchronize()
-            body()      # compiles what is not compiled yet and allocates the libraries' scratch memory before capture
-            torch.cuda.synchronize()
+            if not rebind:  # Probe captures already warmed the same kernels and library scratch.
+                body()
+                torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
             with capturing(g, self.pool, capture_mode()):
                 body()
@@ -1278,14 +1317,15 @@ class RequestGraphs(FlatGraphs):
                 return T
         return None
 
-    def _stage_sflat(self, reqs, T: int, spots=None, media=None) -> list:
+    def _stage_sflat(self, reqs, T: int, spots=None, media=None, targets=None) -> list:
         """Write a session round into the session flat graph's inputs (as `_stage_flat`, with the prefixes in two levels:
         every request's tokens from its resume point to its save point, then every request's rest), the context buffer's
         metadata and saved keys, the resumed states and convolution windows. `spots`: per request without branches of
         its own the positions of its sequence read in place of its last token, or None; `media`: per request the media
         inside its sequence ((position, rows) spans and the value `embed_media` turns into them) written over their
         rows, or None. Returns per request (context start, save point or None)."""
-        sb = self._session_buffers()
+        paged = targets is not None
+        sb = None if paged else self._session_buffers()
         R = SESSION_REQUESTS
         P, B, C = sflat_dims(T)
         S = P + B
@@ -1301,7 +1341,7 @@ class RequestGraphs(FlatGraphs):
         chunks = col("chunks").reshape(C, 2)
         ctx, resume, snap, snapconv = col("ctx"), col("resume"), col("snap"), col("snapconv")
         snap2, snapconv2 = col("snap2"), col("snapconv2")
-        meta = sb["host_meta"].numpy()
+        meta = None if paged else sb["host_meta"].numpy()
         dump = SESSION_CTX - 1
         parts = [self._sflat_parts(req) for req in reqs]
         m2s = [self._sflat_m2(req) for req in reqs]
@@ -1322,11 +1362,13 @@ class RequestGraphs(FlatGraphs):
             lens[2 * R + j] = len(seq) - m
         for j, (seq, *_rest) in enumerate(parts):
             cstart.append(c_at)
-            meta[0, c_at: c_at + len(seq)] = j
-            meta[1, c_at: c_at + len(seq)] = -1
-            meta[2, c_at: c_at + len(seq)] = np.arange(len(seq))
+            if not paged:
+                meta[0, c_at: c_at + len(seq)] = j
+                meta[1, c_at: c_at + len(seq)] = -1
+                meta[2, c_at: c_at + len(seq)] = np.arange(len(seq))
             c_at += len(seq)
-        meta[0, c_at:] = -(2 ** 30)
+        if not paged:
+            meta[0, c_at:] = -(2 ** 30)
 
         def where(j, q):
             """Stream index of position q of request j's prefix sequence; T + saved-window row before the resume point;
@@ -1335,6 +1377,8 @@ class RequestGraphs(FlatGraphs):
             if q < 0:
                 return -1
             if q < start:
+                if paged:
+                    return T + 4 * j + 4 - (start - q) if start - q <= 4 else -1
                 return T + 3 * j + (start - q - 1) if entry is not None and start - q <= 3 else -1
             if q < m2s[j]:
                 return starts1[j] + q - start
@@ -1397,7 +1441,7 @@ class RequestGraphs(FlatGraphs):
             ids[s_] = 0
             pos[s_] = 0
             pos3[:, s_] = 0
-            job[s_] = -1 - ar
+            job[s_] = R if paged else -1 - ar
             br[s_] = -2
             r[0:2, s_] = 0
             r[2, s_] = ar
@@ -1413,7 +1457,8 @@ class RequestGraphs(FlatGraphs):
             h0[R + j] = R + j if m > m2s[j] else j
         h0[2 * R + b:] = 0
         reads[nread:] = 0
-        resume[:] = R
+        resume[:] = -1 if paged else R
+        h0[R + len(parts):2 * R] = 0
         snap[:] = 0
         snapconv[:] = T + 3 * R                               # the zero row
         snap2[:] = 0
@@ -1426,8 +1471,11 @@ class RequestGraphs(FlatGraphs):
             earlier = m2s[j] if mark and m2s[j] > start and m2s[j] < mark else None
             if mark:
                 snap[j] = R + j if m > m2s[j] else j   # level 2's end, or level 1's when level 2 is empty
-                snapconv[4 * j: 4 * j + 4] = [where(j, mark - d) if where(j, mark - d) >= 0 else T + 3 * R
-                                              for d in (1, 2, 3, 4)]
+                if paged:   # pool windows are chronological, -1 supplies left padding
+                    snapconv[4 * j: 4 * j + 4] = [where(j, q) for q in range(mark - 4, mark)]
+                else:
+                    snapconv[4 * j: 4 * j + 4] = [where(j, mark - d) if where(j, mark - d) >= 0 else T + 3 * R
+                                                  for d in (1, 2, 3, 4)]
             if earlier:
                 snap2[j] = j             # the end of level 1, which is the earlier mark
                 snapconv2[4 * j: 4 * j + 4] = [where(j, earlier - d) if where(j, earlier - d) >= 0 else T + 3 * R
@@ -1445,8 +1493,11 @@ class RequestGraphs(FlatGraphs):
         chunks[total:, 0] = S - 1
         chunks[total:, 1] = 0
         n_in = lay["size"]
+        if paged:
+            self.live.stage(parts, targets, starts1, starts3)
+        else:
+            sb["meta"].copy_(sb["host_meta"], non_blocking=True)
         self.flat_in[:n_in].copy_(self.host_flat[:n_in], non_blocking=True)
-        sb["meta"][:, :SESSION_CTX].copy_(sb["host_meta"], non_blocking=True)
         self.staged.record()
         dev_ids = self.flat_in[lay["ids"][0]: lay["ids"][1]]
         torch.index_select(self.lm.embed_tokens.weight, 0, dev_ids, out=self.emb_flat[:T])
@@ -1457,11 +1508,15 @@ class RequestGraphs(FlatGraphs):
                 values.append(held[1])
         if values:
             self.bb.place_media(self.emb_flat, torch.tensor(rows, dtype=torch.long).to(self.emb_flat.device), values)
+        if paged:
+            return out
         copies = _Copies()
         for j, (seq, _, _, entry, start, m) in enumerate(parts):   # saved states, windows and keys of the resumed
             if entry is None:
                 continue
             st = entry.states[start]
+            if profile := self.memory_profile:
+                profile.restore_state(st["S"], st["conv"])
             if isinstance(st["conv"], Views):   # saved by `_sflat_entry`: the pieces of slot j's windows in order
                 sids, dS, wids, dconv = self._entry_slots(j, False)[4]
                 copies.many(dS, [st["S"][i] for i in sids])
@@ -1501,7 +1556,7 @@ class RequestGraphs(FlatGraphs):
             sids, wids = list(states), list(windows)
             conv, back = [], []
             for i in wids:
-                win, kd = windows[i][j], self.conv[i][0].shape[1]
+                win, kd = windows[i][j], self.bb.layers[i].linear_attn.key_dim
                 conv += [win[:kd], win[kd: 2 * kd], win[2 * kd:]]
                 back += [sb["convT"][i][j, :kd], sb["convT"][i][j, kd: 2 * kd], sb["convT"][i][j, 2 * kd:]]
             S = [states[i][j] for i in sids]
@@ -1593,24 +1648,68 @@ class RequestGraphs(FlatGraphs):
 
     def can_replay_live(self, parts):
         length = self.live_shape(parts)
-        return length is not None and ("sflat", length) in self.graphs
+        return length is not None and ("live", length) in self.graphs
+
+    def capture_live(self, spec, max_tokens=None):
+        """Sample the largest live graphs against one layout-compatible block.
+        The warmup request has neither a reader nor a writer, so it touches no history.
+        """
+        from ..graph_plan import GraphPlan
+        from ...runtime.memory.block_pool import BlockPool
+        from ...runtime.memory.manager import HybridMemoryManager
+
+        if self.bb.midloop is not None or self.capture_locked or self.live is not None:
+            return
+        top = _rung(FLAT_LADDER, max_tokens or FLAT_LADDER[-1]) or FLAT_LADDER[-1]
+        shapes = tuple(("live", length) for length in reversed(FLAT_LADDER) if length <= top)
+        budget = BlockPool.plan(spec, spec.block_layout()[0], None)
+        probe = BlockPool(spec, HybridMemoryManager(budget, device=self.device), None)
+        self.live = LiveTable(probe, SESSION_REQUESTS, SESSION_CTX, top)
+        self.graph_plan = GraphPlan(self.device, shapes)
+        self.graph_plan.profile(self.capture)
+
+    def bind_live(self, pool):
+        """Drop the probe graphs before rebinding their metadata to final storage."""
+        if self.live is None or self.live.pool is pool:
+            return
+        for key in tuple(self.graphs):
+            if key[0] == "live":
+                del self.graphs[key]
+        if not pool.blocks:
+            self.live = None
+            return
+        self.live.pool = pool
+        plan = self.graph_plan
+        # First-time shapes still need an eager pass before CUDA capture, even
+        # though ordinary graph creation has been locked for serving.
+        plan.bind(lambda key: self._record(key, rebind=key in plan.sampled), discard=self.graphs.pop)
+        if not any(key[0] == "live" for key in self.graphs):
+            self.live = None
 
     @torch.inference_mode()
-    def run_live(self, parts):
+    def run_live(self, parts, *, targets=None):
         """A round of live streams' parts (`live_shape`) in one replay: per part (final-norm hidden states at its reads,
         and with its mark (states, kv) there as the packed path saves them, the keys and values of every token, else
         None), or None when the round does not fit. A part's rows are its own: what runs beside it moves none of them
         while the graph's length stays the same."""
         T = self.live_shape(parts)
-        if T is None or not self.capture(("sflat", T)):
+        key = ("live" if targets is not None else "sflat", T)
+        if T is None or (targets is not None and key not in self.graphs):
+            return None
+        if targets is None and not self.capture(key):
             return None
         where = self._stage_sflat([self._live_req(p) for p in parts], T, spots=[p[5] for p in parts],
-                                  media=[p[4] for p in parts])
-        self.graphs[("sflat", T)].replay()
+                                  media=[p[4] for p in parts], targets=targets)
+        self.graphs[key].replay()
         hidden = self.out_flat[: sum(len(p[5]) for p in parts)].clone()
         out, at, copies = [], 0, _Copies()
         for j, ((c, saved, _), p) in enumerate(zip(where, parts)):
-            snap = None if saved is None else self._sflat_entry(j, c, saved, copies, upto=len(p[0]))
+            snap = None
+            if saved is not None:
+                if targets is None:
+                    snap = self._sflat_entry(j, c, saved, copies, upto=len(p[0]))
+                else:
+                    snap = ({saved: targets[j]}, {})
             out.append((hidden[at: at + len(p[5])], snap))
             at += len(p[5])
         copies.run()
@@ -1637,6 +1736,7 @@ class RequestGraphs(FlatGraphs):
         return out
 
     def reset(self) -> None:
+        self._sequence_buffers()
         for i in self.S:
             self.S[i].zero_()
             for c in self.conv[i]:
@@ -1646,7 +1746,10 @@ class RequestGraphs(FlatGraphs):
 
     def restore(self, entry, pos: int) -> None:
         """Load the state an Entry saved at `pos` into the buffers."""
+        self._sequence_buffers()
         st = entry.states[pos]
+        if profile := self.memory_profile:
+            profile.restore_state(st["S"], st["conv"])
         for i in self.S:
             self.S[i].copy_(st["S"][i].view_as(self.S[i]))
             for c, t in zip(self.conv[i], st["conv"][i]):

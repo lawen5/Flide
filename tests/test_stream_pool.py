@@ -1,5 +1,6 @@
 """Admission and lease lifetimes for segmented requests on a managed backbone."""
 import copy
+import os
 import pickle
 from types import SimpleNamespace
 
@@ -192,7 +193,7 @@ def test_live_capacity_exception_requires_the_exact_captured_graph():
     graphs.graphs["flat", length] = object()
     with pytest.raises(WorkspaceCapacityError):
         eng.plan_round([large])
-    graphs.graphs["sflat", length] = object()
+    graphs.graphs["live", length] = object()
     assert eng.plan_round([large]).count == 1
     assert eng.streams is None
     with pytest.raises(WorkspaceCapacityError):
@@ -336,6 +337,244 @@ def test_stream_budget_rejection_does_not_block_next_online_part():
     assert valid.result(timeout=3)[0][1] == 23
     assert batcher.memory_rejections == 1 and batcher.memory_waits == batcher.runtime_capacity_errors == 0
     assert not eng.runtime_pool.streams
+    eng.memory_manager.check_invariants()
+
+
+@pytest.fixture
+def live_capture(monkeypatch):
+    """Use real admission, staging selection and warmup decisions without a GPU."""
+    from contextlib import nullcontext
+    from flide.backbones.qwen35 import graphs
+
+    class Graph:
+        pass
+
+    eng = _engine(tp=False, streaming=True)
+    g = graphs.RequestGraphs.__new__(graphs.RequestGraphs)
+    g.bb, g.device, g.pool = SimpleNamespace(midloop=None), torch.device("cpu"), object()
+    g.graphs, g.failed, g.live = {("flat", 128): Graph()}, set(), None
+    g.P = g.pos_start = g.lens = g.clen = g.clen2 = torch.zeros(1)
+    calls, failures = [], set()
+
+    def stage(reqs, length, *, targets):
+        assert targets == [None] and reqs[0][2:] == (None, 0, None)
+
+    def body(length, *, sess, live):
+        assert sess and live is g.live
+        calls.append((live.pool.blocks, length))
+        if calls[-1] in failures:
+            raise RuntimeError("simulated live capture failure")
+
+    g._stage_sflat, g._flat = stage, body
+    monkeypatch.setattr(graphs, "capturing", lambda *_: nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    eng._diagnostic_graphs = g
+    eng.backbone.request_graphs = lambda: g
+    return eng, g, calls, failures
+
+
+def test_live_profile_samples_two_shapes_and_warms_missing_shapes_on_binding(live_capture):
+    import weakref
+
+    eng, g, calls, _ = live_capture
+    pool = eng.runtime_pool
+    g.capture_live(eng._memory_spec, max_tokens=310)
+    assert g.graph_plan.sampled == (("live", 320), ("live", 256))
+    assert calls == [(1, 320), (1, 320), (1, 256), (1, 256)]
+    probe = weakref.ref(g.live.pool)
+    old = [weakref.ref(g.graphs[key]) for key in g.graph_plan.sampled]
+    table = g.live
+    g.lock_capture()
+    g.bind_live(pool)
+    assert probe() is None and all(graph() is None for graph in old)
+    assert g.live is table and g.live.pool is pool
+    # Sampled rungs can record immediately. New rungs need both an eager
+    # forward for kernel initialization and the forward inside capture.
+    assert calls[4:] == [(pool.blocks, n) for n in (320, 256, 192, 192, 128, 128)]
+    assert set(g.graphs) == {("flat", 128), ("live", 128), ("live", 192), ("live", 256), ("live", 320)}
+    g.bind_live(pool)
+    assert not g.capture(("live", 384)) and len(calls) == 10
+
+
+@pytest.mark.parametrize("all_failed", [False, True])
+def test_failed_live_binding_falls_back_to_packed_without_late_capture(live_capture, all_failed):
+    eng, g, calls, failures = live_capture
+    pool = eng.runtime_pool
+    g.capture_live(eng._memory_spec, max_tokens=256)
+    failures.update((pool.blocks, n) for n in ((128, 192, 256) if all_failed else (128,)))
+    g.lock_capture()
+    g.bind_live(pool)
+    assert (g.live is None) == all_failed
+    assert ("flat", 128) in g.graphs and ("live", 128) not in g.graphs
+    before = len(calls)
+    assert eng.run_plans([_part("s", 11)])[0][0][1] == 12
+    assert eng.live_paths == {"packed": 1, "graph": 0} and len(calls) == before
+    pool.manager.check_invariants()
+
+
+def test_empty_history_pool_releases_live_probes(live_capture):
+    eng, g, calls, _ = live_capture
+    g.capture_live(eng._memory_spec, max_tokens=128)
+    g.lock_capture()
+    g.bind_live(_engine(blocks=0).runtime_pool)
+    assert g.live is None and set(g.graphs) == {("flat", 128)}
+    assert calls == [(1, 128), (1, 128)]
+
+
+def test_failed_probe_and_unfunded_shape_are_not_retried_in_serving(live_capture):
+    eng, g, calls, failures = live_capture
+    failures.add((1, 256))
+    g.capture_live(eng._memory_spec, max_tokens=256)
+    assert g.graph_plan.sampled == (("live", 192),)
+    g.graph_plan.reserve(0)
+    g.lock_capture()
+    g.bind_live(eng.runtime_pool)
+    assert set(g.graphs) == {("flat", 128), ("live", 192)}
+    assert g.graph_plan.skipped == 1
+    eng.run_plans([_part("s", 11)])
+    assert eng.live_paths == {"packed": 1, "graph": 0}
+    assert calls == [(1, 256), (1, 192), (1, 192), (eng.runtime_pool.blocks, 192)]
+
+
+def test_graph_only_admission_pins_and_writes_without_packed_scratch():
+    from flide.backbones.qwen35.graphs import RequestGraphs
+
+    eng = _engine(blocks=128, tp=False, streaming=True)
+    graphs = RequestGraphs.__new__(RequestGraphs)
+    graphs.bb, graphs.graphs = SimpleNamespace(midloop=None), {}
+    eng._diagnostic_graphs = graphs
+    eng.backbone.request_graphs = lambda: graphs
+    first = _part("s", 11)
+    eng.run_plans([first])  # missing graph executes packed, using the same writer
+    previous = eng.streams.get("s")
+    big = _part("s", 400)
+    part = eng._stream_part(big, preview=True)
+    length = graphs.live_shape([part["graph"]])
+    graphs.graphs["live", length] = object()
+    request, = eng.plan_round([big]).requests
+    assert request.packed is None and request.mark is previous[2].states[22]
+    assert request.stream_blocks == eng.runtime_pool.required(422) - 22 // eng.runtime_pool.rows
+
+    def fail(parts, *, targets):
+        assert not request.mark.idle() and targets[0].position == 422
+        raise RuntimeError("replay failed")
+
+    graphs.run_live = fail
+    with pytest.raises(RuntimeError, match="replay failed"):
+        eng.run_plans([big])
+    assert eng.streams.get("s") is previous
+    assert eng.runtime_pool.stats()["cached_blocks"] == len(request.mark.blocks)
+    assert not eng.memory_manager.busy_count()
+    eng.memory_manager.check_invariants()
+
+
+@pytest.mark.parametrize("tail", [0, 3])
+def test_graph_stages_ids_and_only_copies_valid_tail_rows(tail):
+    from flide.backbones.qwen35.live import LiveTable
+    from flide.runtime.memory.checkpoint import StreamCheckpoint
+    from flide.runtime.memory_profile import MemoryProfile
+
+    pool = _engine().runtime_pool
+    profile = pool.memory_profile = MemoryProfile()
+    rows = pool.rows
+    table = LiveTable(pool, 2, 512, 128)
+    pool.storage.zero_()
+    pool.storage[6].fill_(7)
+    pool.storage[2].fill_(9)
+    before = pool.storage.clone()
+    start = rows + tail
+    source = StreamCheckpoint(pool, start, None, (1, 6, 2) if tail else (1, 6))
+    target = StreamCheckpoint(pool, start + 1, None, (3, 6, 4))
+    target.shared_blocks = 1
+    entry = SimpleNamespace(states={start: source})
+    parts = [(range(start + 2), [], None, entry, start, start + n) for n in (1, 2)]
+    table.stage(parts, [target, None], [0, 1], [3, 4])
+    assert table.mapping.tolist() == [[1, 1, 3, 0]]
+    assert table.dest.tolist() == [2, -1, -1, -1, -1, -1]
+    assert table.table[:9].tolist() == [9, start + 1, 3, 11, start, 1, 0, 0, 0]
+    assert table.table[9:12 + bool(tail)].tolist() == [6, 4, 6] + ([2] if tail else [])
+    for plane in pool.kv[0]:
+        assert torch.equal(plane[4, :tail], plane[2, :tail])
+        assert not plane[4, tail:].any()
+    assert torch.equal(pool.storage[:4], before[:4]) and torch.equal(pool.storage[5:], before[5:])
+    assert profile.copies["kv_cow"] == tail * sum(x[0, 0].nbytes for x in pool.kv[0])
+    assert sum(profile.copies.values()) == profile.copies["kv_cow"]
+    table.stage(parts[1:], [None], [0], [2])
+    assert table.dest.eq(-1).all() and table.windows.eq(-1).all()
+    assert sum(profile.copies.values()) == profile.copies["kv_cow"]
+
+
+@pytest.mark.parametrize("invariant,tree", [(False, False), (True, False), (False, True)])
+@pytest.mark.skipif(not torch.cuda.is_available() or not os.getenv("FLIDE_TEST_KNOWLINE"),
+                    reason="requires CUDA and a local hybrid checkpoint")
+def test_live_graph_and_packed_roundtrip_without_dense_snapshots(monkeypatch, invariant, tree):
+    from flide import settings
+    from flide.formats.base import Format
+    from flide.runtime.memory.checkpoint import StreamCheckpoint
+
+    monkeypatch.setattr(settings, "batch_invariant", invariant)
+    monkeypatch.setattr(Format, "live_streams", True)
+    monkeypatch.setenv("FLIDE_MEMORY_PROFILE", "1")
+    eng = Engine(os.environ["FLIDE_TEST_KNOWLINE"], format="knowline", device="cuda:0",
+                 capture=128, budget=512, prefill_chunk=128, session_cache_gb=.2,
+                 backbone_options={"cuda_graphs": True}, session_mark_dtype="bf16" if tree else "fp32",
+                 experimental_prefix_tree=tree, batch_invariant=invariant)
+    graphs = eng._diagnostic_graphs
+    assert ("live", 128) in graphs.graphs and graphs.live.pool is eng.runtime_pool
+    assert not graphs.capture(("sflat", 128)) and not graphs.capture(("live", 256))
+    assert graphs.sess is None and not graphs.K and not graphs.S
+    # Exercise both directions with two independent streams, including shared pages and COW.
+    def run(prefix):
+        values = []
+        for n, layer, end in ((100, None, False), (1, 1, False), (3, None, False), (1, None, True)):
+            parts = [_part(prefix + key, n, layer=layer, end=end) for key in ("a", "b")]
+            parts[1].suffixes[0][-1] = 821
+            out, _ = eng.run_plans(parts)
+            values.append([x[0] for x in out])
+            if not end and prefix == "pool":
+                entry = eng.streams.get("poola")[2]
+                assert not entry.kv and isinstance(entry.states[len(entry.tokens)], StreamCheckpoint)
+            if tree and not end and prefix == "dense":
+                # The legacy reference always stores FP32. Round the saved
+                # recurrent states at exactly the same BF16 boundaries.
+                with torch.inference_mode():
+                    for key in ("a", "b"):
+                        entry = eng.streams.get(prefix + key)[2]
+                        for state in entry.states[len(entry.tokens)]["S"].values():
+                            state.copy_(state.bfloat16())
+        return values
+
+    profile = eng.runtime_pool.memory_profile
+    with monkeypatch.context() as patch:
+        patch.setattr(graphs, "_sflat_entry", lambda *a, **kw: pytest.fail("dense snapshot allocated"))
+        actual = run("pool")
+    assert eng.live_paths == {"graph": 6, "packed": 2}
+    assert graphs.sess is None and not graphs.K and not graphs.S
+    pool = eng.runtime_pool
+    copied_rows = 2 * (111 % pool.rows + 112 % pool.rows)
+    assert profile.copies["kv_cow"] == copied_rows * sum(t[0, 0].nbytes for pair in pool.kv.values() for t in pair)
+    assert sum(profile.copies.values()) == profile.copies["kv_cow"]
+    if invariant:
+        # Different launch sizes are bit comparable only in invariant mode.
+        monkeypatch.setattr(eng.backbone, "request_graphs", lambda: None)
+        monkeypatch.setattr(eng, "_diagnostic_graphs", None)
+        expected = run("packed")
+        assert eng.live_paths == {"graph": 6, "packed": 10}
+    else:
+        # Use the legacy graph as a same-shape reference in a separate stream store.
+        monkeypatch.setattr(eng, "_uses_stream_pool", lambda: False)
+        monkeypatch.setattr(eng, "streams", None)
+        monkeypatch.setattr(graphs, "capture_locked", False)
+        assert graphs.capture(("sflat", 128))
+        expected = run("dense")
+        assert profile.copies["kv_restore"] > 0 and profile.copies["gdn_restore"] > 0
+    for left, right in zip(actual, expected):
+        torch.testing.assert_close(torch.tensor(left), torch.tensor(right), rtol=0, atol=0)
+    torch.cuda.synchronize()
+    eng.memory_manager.collect()
+    assert eng.runtime_pool.stats()["free_blocks"] == eng.runtime_pool.blocks
     eng.memory_manager.check_invariants()
 
 

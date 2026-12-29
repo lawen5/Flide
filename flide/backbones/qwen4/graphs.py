@@ -33,9 +33,6 @@ class Qwen4Graphs(RequestGraphs):
 
     def __init__(self, bb):
         super().__init__(bb)
-        # the per-layer states of the sequence, branch and session graphs, which Qwen4 does not run (about 0.7 GiB)
-        for name in ("K", "V", "conv", "S", "conv_mark", "S_mark", "conv_mark2", "S_mark2"):
-            setattr(self, name, {})
         self.media = False
         self.ple_layers = list(bb.ple_layers)
         self.ple_emb, self.ple_rows, self.host_emb, self.host_rows = {}, None, {}, None

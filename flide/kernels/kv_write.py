@@ -43,6 +43,8 @@ def _store(K, V, KP, VP, DST, RUNS, count, first, sk, sv, block_stride,
     # Slots are shared by all layers. The view's base selects the layer,
     # and the stride skips the other layers when crossing a page boundary.
     slot = tl.load(DST + row)
+    if slot < 0:
+        return
     dst = (slot // PAGE) * block_stride + (slot % PAGE) * WIDTH
     if RUNS is None:
         src = row + first
@@ -70,3 +72,22 @@ def store_cache(k, v, kp, vp, slots, first, runs):
     _store[(len(slots), triton.cdiv(width, 256))](
         k, v, kp, vp, slots, runs, len(runs) if runs is not None else 0,
         first, k.stride(0), v.stride(0), kp.stride(0), kp.shape[1], width, 256)
+
+@triton.jit
+def _live_slots(TABLE, JOB, POS, SLOTS, N: tl.constexpr, PAGE: tl.constexpr, TILE: tl.constexpr):
+    row = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    valid = row < N
+    job = tl.load(JOB + row, valid, 0)
+    pos = tl.load(POS + row, valid, 0)
+    # Terminal streams have no writable prefix. Padding has a zero-length header.
+    base = tl.load(TABLE + job * 3)
+    end = tl.load(TABLE + job * 3 + 1)
+    write = valid & (pos < end)
+    block = tl.load(TABLE + base + pos // PAGE, write, 0)
+    slot = block.to(tl.int64) * PAGE + pos % PAGE
+    tl.store(SLOTS + row, tl.where(write, slot, -1), valid)
+
+
+def live_slots(table, jobs, positions, slots, page):
+    """One graph-sized slot vector reused by every layer, including mixed terminal and saving parts."""
+    _live_slots[(triton.cdiv(len(slots), 256),)](table, jobs, positions, slots, len(slots), page, 256)

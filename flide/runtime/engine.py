@@ -562,6 +562,14 @@ class Engine:
             # so _tree_buffers() and captured tree graphs are accounted for before sizing self.sessions.budget.
             if can_capture_tree and not defer_tree_capture:
                 graphs.capture_tree(max_tokens=limit)
+        if (pooled and not self._tp_pool and capture is not False and self.stream_bytes > 0
+                and getattr(self.format, "live_streams", False)):
+            # Recurrent prefix caching disables ordinary request graphs. Allow
+            # just the paged stream ladder alongside the specialized hit graphs.
+            if graphs is None and self.hit_graphs is not None:
+                self._diagnostic_graphs = self.backbone.request_graphs(live=True)
+            if hasattr(self._diagnostic_graphs, "capture_live"):
+                self._diagnostic_graphs.capture_live(spec, max_tokens=limit or self.format.whole_stream)
         if pooled and self.hit_graphs is not None:
             max_suffix = min(limit or self.budget, self.budget)
             self.hit_graphs.profile(self.backbone, spec, max_suffix,
@@ -713,6 +721,8 @@ class Engine:
         else:
             self._init_planned_pool(plan.budget)
         pool = self.runtime_pool
+        if not self._tp_pool and hasattr(graphs, "bind_live"):
+            graphs.bind_live(pool)
         if hit_plan is not None:
             hits.bind(self.backbone)
         ws = self.backbone.layer_workspace
@@ -2120,7 +2130,7 @@ class Engine:
             layout = PackedLayout(live, levels, maps, limit)
         else:
             replay = getattr(getattr(self, "_diagnostic_graphs", None), "can_replay_live", None)
-            if not (room is not None and not self._uses_stream_pool() and part["graph"] is not None
+            if not (room is not None and not getattr(self, "_tp_pool", False) and part["graph"] is not None
                     and callable(replay) and replay([part["graph"]])):
                 raise WorkspaceCapacityError(f"live stream needs {live} tokens, workspace limit {limit}")
         # Retention includes inherited pages. Only private blocks need a new lease.
@@ -2209,6 +2219,33 @@ class Engine:
                 results.extend(self._streams(remaining[:plan.count], owner.inputs))
         return results
 
+    def _stream_graph(self, graphs, group, reserved):
+        parts = [part["graph"] for _, part in group]
+        if not self._uses_stream_pool():
+            return graphs.run_live(parts)
+        # The graph owns its input buffers. Only the already captured shape
+        # may bypass the packed workspace limit and it still needs its pins.
+        if not graphs.can_replay_live(parts):
+            return None
+        pool = self.runtime_pool
+        with contextlib.ExitStack() as stack:
+            targets = []
+            for index, part in group:
+                start, pos = part["start"], part["mark"]
+                resumes = [(0, part["entry"], start)] if start else []
+                reads = pool.pin(resumes, stack, reserved.reads)
+                target = None
+                if pos is not None:
+                    marks = stack.enter_context(pool.writable_marks(
+                        [(0, pos)], reads, stack, resumes=resumes, required=True,
+                        reserved=reserved.requests[index].writer, stream=True))
+                    target = marks[0, pos][0]
+                targets.append(target)
+            got = graphs.run_live(parts, targets=targets)
+            if got is None:
+                raise RuntimeError("captured live graph unavailable after reservation")
+            return got
+
     def _streams(self, plans: Sequence[Plan], reserved=None) -> list:
         """Parts of live streams in the order given: per part (its output or the error it was refused with, "graph" or
         "packed"). A stream's parts run one after another; parts of different streams that the graphs take run
@@ -2226,7 +2263,7 @@ class Engine:
         graphs = getattr(self, "_diagnostic_graphs", None)
         if graphs is None:
             graphs = getattr(self.backbone, "request_graphs", lambda: None)()
-        live = not self._uses_stream_pool() and hasattr(graphs, "live_shape")
+        live = not getattr(self, "_tp_pool", False) and hasattr(graphs, "live_shape")
         out: list = [None] * len(plans)
         todo = list(range(len(plans)))
         while todo:
@@ -2256,7 +2293,7 @@ class Engine:
             for T, rs in rounds.items():
                 for r in rs:
                     try:
-                        got = graphs.run_live([part["graph"] for _, part in r])
+                        got = self._stream_graph(graphs, r, reserved)
                     except Exception as exc:   # the round's error, each of its parts'
                         for i, _ in r:
                             out[i] = (exc, "graph")

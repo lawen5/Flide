@@ -517,9 +517,9 @@ class Qwen35(Backbone):
                 m.conv_dim = 2 * m.key_dim + m.value_dim
         torch.cuda.empty_cache()
 
-    def request_graphs(self):
-        """CUDA graphs for one request at a time (graphs.py), built on first use; None without CUDA graphs."""
-        if not self.cuda_graphs or self.device.type != "cuda" or not self._graphs_fit():
+    def request_graphs(self, *, live=False):
+        """The prefix tree can disable ordinary graphs while streaming formats still use paged replay."""
+        if not (self.cuda_graphs or live) or self.device.type != "cuda" or not self._graphs_fit():
             return None
         if getattr(self, "_graphs", None) is None:
             from .graphs import RequestGraphs
