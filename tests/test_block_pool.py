@@ -1186,6 +1186,100 @@ def test_fixed_chunk_startup_and_round_admission():
         eng.admit_round([plan(960)])
 
 
+@pytest.mark.parametrize("chunk", [0, 128])
+def test_admission_checks_prefix_reads_before_launch(chunk):
+    from flide.formats.base import Plan, Read
+    from flide.runtime.memory.budget import WorkspaceCapacityError
+    from flide.runtime.schedule import schedule
+
+    eng = _admission_engine()
+    eng.prefill_chunk = chunk
+    ws = eng.backbone.layer_workspace
+    limit = ws.token_limit(ws.storage.nbytes)
+    read = Read(None, positions=(0,))
+    small = Plan([7] * 8, [[1]], (Read(None),))
+    large = Plan([8] * limit, [[1]], (read,))
+    assert eng.admit_round([small, large]) == 1
+    with pytest.raises(WorkspaceCapacityError, match="workspace limit"):
+        eng.plan_round([large])
+    # Each branch fits with its prefix, even though the whole request does not.
+    split = Plan([8] * (limit - 1), [[1], [2]], (read,))
+    plan = eng.plan_round([split])
+    req, = plan.requests
+    assert req.chunk is req.mark is None and req.packed.limit == limit
+    batches = schedule([split], eng.budget, workspace=ws, requests=plan.requests, indexed=False)
+    assert [mb.tokens for mb in batches] == [limit, limit]
+
+
+def test_admission_does_not_discount_ineligible_cached_prefix():
+    from flide.formats.base import Plan, Read
+    from flide.runtime.memory.budget import WorkspaceCapacityError
+
+    eng = _admission_engine()
+    pool, cache, mgr = make_unified_pool(blocks=39)
+    eng.backbone.layer_workspace.pool = eng.state_pool = eng.runtime_pool = pool
+    eng.sessions = cache
+    prefix = [7] * 192
+    with ExitStack() as stack:
+        with pool.prepare([(0, len(prefix))], {}, stack) as io:
+            mark = io.marks[0, len(prefix)][0]
+        cache.insert(Entry(prefix, {len(prefix): mark}, {}))
+    hit = Plan(prefix, [[1]], (Read(None),))
+    assert eng.plan_round([hit]).requests[0].mark is mark
+    with pytest.raises(WorkspaceCapacityError, match="workspace limit"):
+        eng.plan_round([Plan(prefix, [[1]], (Read(None, positions=(-2,)),))])
+    assert not mgr.busy_blocks()
+    mgr.check_invariants()
+
+
+@pytest.mark.parametrize("attention", ["causal", "blocks", "set"])
+def test_admission_prices_independent_sequences_per_job(attention):
+    from flide.formats.base import Plan, Read
+    from flide.runtime.memory.budget import WorkspaceCapacityError
+    from flide.runtime.schedule import schedule
+
+    eng = _admission_engine()
+    ws = eng.backbone.layer_workspace
+    limit = ws.token_limit(ws.storage.nbytes)
+    # Block and set attention append a dummy branch to each independent job.
+    length = limit - int(attention != "causal")
+
+    def independent(n):
+        segments = [(2, length), (2, n)] if attention == "set" else None
+        return Plan([], [[7] * length, [8] * n], (Read(None, positions=(0,)),),
+                    attention=attention, segments=segments)
+
+    fits = independent(length)
+    plan = eng.plan_round([fits])
+    assert plan.count == 1
+    batches = schedule([fits], eng.budget, workspace=ws, requests=plan.requests, indexed=False)
+    assert [mb.tokens for mb in batches] == [limit, limit]
+    with pytest.raises(WorkspaceCapacityError):
+        eng.plan_round([independent(length + 1)])
+
+
+def test_independent_sequences_require_a_captured_graph_for_the_actual_batch(monkeypatch):
+    from flide import settings
+    from flide.formats.base import Plan, Read
+    from flide.runtime.memory.budget import WorkspaceCapacityError
+
+    monkeypatch.setattr(settings, "batch_invariant", False)
+    eng = _admission_engine()
+    ws = eng.backbone.layer_workspace
+    length = ws.token_limit(ws.storage.nbytes)
+    plan = Plan([], [[1] * length, [2] * length], (Read(None),), attention="blocks")
+    graphs = SimpleNamespace(
+        whole=lambda item: False, block_attention=True, alone_reads=True,
+        flat_cost=lambda item: (len(item[0]) + 1,), flat_rung=lambda n, tokens: tokens,
+        flat_shape=lambda items: sum(len(item[0]) + 1 for item in items),
+        graphs={("flat", length + 1): object()})
+    eng._diagnostic_graphs = graphs
+    with pytest.raises(WorkspaceCapacityError):
+        eng.plan_round([plan])
+    graphs.graphs["flat", 2 * (length + 1)] = object()
+    assert eng.admit_round([plan]) == 1
+
+
 def test_online_memory_admission_waits_and_rejects_before_launch(monkeypatch):
     from threading import Event
     from flide.runtime.engine import Plan, Read

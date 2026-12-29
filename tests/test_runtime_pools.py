@@ -78,6 +78,26 @@ def test_shared_pages_still_need_one_dense_prefix_per_packed_job():
     eng.memory_manager.check_invariants()
 
 
+def test_independent_sequences_charge_staged_kv_during_admission():
+    from flide.runtime.memory.budget import WorkspaceCapacityError
+    from flide.runtime.memory.workspace import layer_bytes
+    from flide.runtime.schedule import schedule
+
+    eng = _grouped_engine()
+    ws = eng.backbone.layer_workspace
+    plan = Plan([], [[1] * 64, [2] * 128], (Read(None, positions=(0,)),))
+    # A causal job uses its last token as the branch and stages all earlier rows.
+    exact = ws.metadata_bytes + layer_bytes(ws.compute_layout, 128, 1, 127)
+    ws.storage = ws.storage[:exact]
+    assert eng.admit_round([plan]) == 1
+    assert len(schedule([plan], eng.budget, workspace=ws, indexed=False)) == 2
+    ws.storage = ws.storage[:-1]
+    with pytest.raises(WorkspaceCapacityError):
+        eng.plan_round([plan])
+    with pytest.raises(WorkspaceCapacityError):
+        schedule([plan], eng.budget, workspace=ws, indexed=False)
+
+
 def test_dense_kv_offsets_fit_int32_even_with_spare_workspace():
     from flide.runtime.memory.attention_metadata import PackedMaps
 

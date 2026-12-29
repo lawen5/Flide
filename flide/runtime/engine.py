@@ -1776,8 +1776,20 @@ class Engine:
                 if p.stream is not None or _is_multimodal_plan(p):
                     yield RequestPlan(p)
                     continue
+                if not p.prefix:
+                    # split_plan makes one job per sequence. Causal jobs move
+                    # the last token to the branch, blocks/set append a dummy.
+                    # The longest job bounds both input rows and staged KV.
+                    longest = max(map(len, p.suffixes)) + int(_blocks(p))
+                    single = planner.layout(longest, 1, PackedMaps(rows=longest - 1))
+                    if single.tokens > single.limit and not self._captured_flat(p):
+                        raise WorkspaceCapacityError(
+                            f"sequence needs {single.tokens} tokens, workspace limit {single.limit}")
+                    # Each job gets its own layout when grouped into microbatches.
+                    yield RequestPlan(p)
+                    continue
                 resumable = self._resumable(p)
-                if p.prefix and self.sessions is not None and getattr(pool, "store", None) is not None:
+                if self.sessions is not None and getattr(pool, "store", None) is not None:
                     # A single resumed job makes pack() build context for every
                     # prefix in the batch, including jobs that cannot resume.
                     start, node = 0, None
@@ -1796,10 +1808,9 @@ class Engine:
                         return
                     yield RequestPlan(p, packed=packed, cumulative=cumulative, kv_node=node)
                     continue
-                if not resumable:
-                    yield RequestPlan(p)
-                    continue
-                mark = self._usable_mark(p) if self.sessions is not None else None
+                # A request that needs the original prefix must fit from row
+                # zero. Only resumable requests can skip or chunk the prefix.
+                mark = self._usable_mark(p) if resumable and self.sessions is not None else None
                 n = len(p.prefix)
                 start = mark.position if mark is not None else 0
                 branch = max(map(len, p.suffixes))
@@ -1808,19 +1819,11 @@ class Engine:
                           if ws.packed_inputs and self.sessions is not None else PackedMaps())
                 packed = planner.layout(p.tokens - start, int(start < n), single)
                 single_limit = packed.limit
-                chunked = (self.prefill_chunk and getattr(self.backbone, "chunked_prefill", False)
+                chunked = (resumable and self.prefill_chunk and getattr(self.backbone, "chunked_prefill", False)
                            and n - start > self.prefill_chunk)
-                if chunked or n - start + branch > single_limit:
-                    # A captured flat graph owns its workspace independently.
-                    graphs = getattr(self, "_diagnostic_graphs", None)
-                    if graphs is not None and hasattr(graphs, "flat_shape"):
-                        item = self._flat_item(p, graphs)
-                        if item is not None:
-                            shape = graphs.flat_shape([item])
-                            kind = "flatw" if graphs.whole(item) else "flat"
-                            if (kind, shape) in graphs.graphs:
-                                yield RequestPlan(p)
-                                continue
+                if (chunked or n - start + branch > single_limit) and self._captured_flat(p):
+                    yield RequestPlan(p)
+                    continue
                 if chunked:
                     layout = self._chunk_layout(p, start, self.budget)
                     if not room.add(mark, layout.private_blocks):
@@ -1851,6 +1854,28 @@ class Engine:
                 if i:
                     return
                 raise
+
+    def _captured_flat(self, plan):
+        """Only an already captured flat graph can supply its own workspace."""
+        graphs = getattr(self, "_diagnostic_graphs", None)
+        if not hasattr(graphs, "flat_shape") or not hasattr(graphs, "whole"):
+            return False
+        if plan.prefix:
+            item = self._flat_item(plan, graphs)
+            if item is None:
+                return False
+            rounds = [[item]]
+        else:
+            items = self._alone_items(plan, graphs)
+            if not items:
+                return False
+            rounds = ([items[k] for k in sel] for sel in self._flat_rounds(graphs, items))
+        for batch in rounds:
+            shape = graphs.flat_shape(batch)
+            kind = "flatw" if graphs.whole(batch[0]) else "flat"
+            if shape is None or (kind, shape) not in graphs.graphs:
+                return False
+        return True
 
     @contextlib.contextmanager
     def _append_prefill(self, pool, plan, session, reads, layout, writer=None):
