@@ -319,6 +319,10 @@ class GemmaGraphs(FlatGraphs):
         length, blocks, images = replay
         return self._cache_name(blocks, images), length
 
+    def capture_graph_key(self, key):
+        name, length = key
+        self.capture(length, blocks=name != "graphs", images=name == "igraphs")
+
     def _body(self, L: int, blocks: bool = False, save: int = 0, images: bool = False):
         """`save`: the session store's sliding rows the replay writes ("fs" shapes); 0 for none. `images`: under block
         attention, the tokens of one image see each other on the sliding layers."""
@@ -397,6 +401,9 @@ class GemmaGraphs(FlatGraphs):
                 self._body(L, blocks, images=images)
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:
+            # A peer may still be in a model collective. Even the readiness vote is unsafe.
+            if world() > 1:
+                raise
             log.warning("CUDA graph (gemma4, %d tokens) not captured (%s: %s); that length runs eagerly", L,
                         type(exc).__name__, str(exc)[:200])
             failed.add(L)
@@ -412,8 +419,18 @@ class GemmaGraphs(FlatGraphs):
         t0 = time.perf_counter()
         lengths = sorted((x for x in self.ladder if max_tokens is None or x <= max_tokens), reverse=True)
         for i, L in enumerate(lengths, 1):
-            if self.capture(L) and L < self.pick and L not in self.cost:
-                self._time(L, self.graphs[L])
+            captured = self.capture(L)
+            if L < self.pick and L not in self.cost:
+                if world() > 1:
+                    # Timing replays include all-reduces. No rank may replay
+                    # this length until every rank has captured it.
+                    import torch.distributed as dist
+
+                    ready = torch.tensor(int(captured), device=self.bb.device)
+                    dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+                    captured = bool(ready.item())
+                if captured:
+                    self._time(L, self.graphs[L])
             capture_progress(i, len(lengths), t0, "CUDA graphs (gemma4)", log_fn or log.info)
         if self.cost:
             if world() > 1:   # every rank replays the same lengths: each length's slowest rank decides
@@ -693,6 +710,8 @@ class GemmaGraphs(FlatGraphs):
                 body()
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:
+            if world() > 1:
+                raise
             log.warning("session graph (gemma4, %s) not captured (%s: %s); those rounds run packed", shape,
                         type(exc).__name__, str(exc)[:200])
             self.sfailed.add(shape)

@@ -11,7 +11,7 @@ import torch
 
 from ... import settings
 from ...formats.base import FINAL
-from ..parallel import capture_mode, capturing
+from ..parallel import capture_mode, capturing, world
 from ..base import FlatGraphs, capture_progress
 
 log = logging.getLogger("flide.graphs")
@@ -179,6 +179,9 @@ class Qwen2Graphs(FlatGraphs):
             with capturing(graph, self.pool, capture_mode()):
                 output = body()
         except RuntimeError as exc:
+            # A peer may still be in a collective from warmup or capture.
+            if world() > 1:
+                raise
             log.warning("CUDA graph (%s, shape %s) not captured: %s", self.backbone.config.model_type, key,
                         str(exc)[:240])
             self.failed.add(key)
@@ -233,6 +236,20 @@ class Qwen2Graphs(FlatGraphs):
     def flat_graph_key(self, items):
         rung = self.flat_shape(items)
         return ("graphs", self._flat_key(*rung)) if rung is not None else None
+
+    @torch.inference_mode()
+    def capture_graph_key(self, key):
+        """Prepare a TP replay without staging a request or replaying its collectives."""
+        _, shape = key
+        size, full = shape[0], len(shape) == 3
+        if shape != self._flat_key(size, full):
+            raise ValueError("tensor parallel ranks disagree on the Qwen graph product mode")
+        with self.lock, torch.cuda.device(self.device):
+            torch.cuda.current_stream().wait_event(self.done)
+            try:
+                self._capture(size, full)
+            finally:
+                self.done.record()
 
     @torch.inference_mode()
     def run_flat(self, items):

@@ -211,6 +211,31 @@ def test_stream_worker_uses_local_snapshot_and_shared_physical_ids():
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2 or not os.getenv("FLIDE_TEST_KNOWLINE"),
                     reason="requires two CUDA devices and KnowLine weights")
+def test_real_tp_budgeted_flat_capture_and_replay():
+    from flide.runtime.engine import Engine
+
+    eng = Engine(os.environ["FLIDE_TEST_KNOWLINE"], format="knowline", device="cuda:0", budget=256,
+                 backbone_options={"tp": 2, "cuda_graphs": True}, capture=128, session_cache_gb=0.2)
+    try:
+        graphs = eng.backbone.request_graphs()
+        items = [(list(range(64)), [[66, 67]])]
+        assert graphs is not None and graphs.capture_locked and graphs.can_replay_flat(items)
+        larger = [(list(range(160)), [[66, 67]])]
+        assert graphs.run_flat(larger) is None and not graphs.can_replay_flat(larger)
+        first = graphs.run_flat(items)
+        assert first is not None and graphs.can_replay_flat(items)
+        other = graphs.run_flat([(list(range(64)), [[69, 70]])])
+        again = graphs.run_flat(items)
+        assert torch.isfinite(first).all() and not torch.equal(first, other)
+        torch.testing.assert_close(first, again, rtol=0, atol=0)
+    finally:
+        eng.backbone.close()
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2 or not os.getenv("FLIDE_TEST_KNOWLINE"),
+                    reason="requires two CUDA devices and KnowLine weights")
 def test_real_tp_profile_and_two_stream_parts():
     from flide.runtime.engine import Engine
 

@@ -5,10 +5,15 @@ from typing import Any, ClassVar
 
 
 class FlatGraphs:
-    """Read-only lookup of the graph a backend would use for a complete round."""
+    """Lookup and admission of ordinary request graphs."""
 
     media = False
     flat_caches = ("graphs",)
+    capture_locked = False
+
+    def lock_capture(self):
+        """The runtime has sampled this graph pool. Missing request shapes now run packed."""
+        self.capture_locked = True
 
     def flat_graph_key(self, items, **options) -> tuple[str, Any] | None:
         """Cache attribute and key for run_flat(items), or None for unsupported inputs."""

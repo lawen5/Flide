@@ -52,7 +52,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from ...kernels import attention as attn_kernel, gdn, gpu
 from ...kernels.fp8 import mm
 from ...states import PAGE
-from ..parallel import capture_mode, capturing
+from ..parallel import capture_mode, capturing, world
 from ... import settings
 from ..base import FlatGraphs, capture_progress, norm_eps
 from ...states import Views
@@ -856,6 +856,9 @@ class RequestGraphs(FlatGraphs):
                 body()
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:
+            # Let the TP supervisor stop peers still in a warmup or capture collective.
+            if world() > 1:
+                raise
             log.warning("CUDA graph %s not captured (%s: %s); that shape runs eagerly", shape, type(exc).__name__,
                         str(exc)[:200])
             self.failed.add(shape)
@@ -908,6 +911,28 @@ class RequestGraphs(FlatGraphs):
             self.capture(s)
         (log_fn or log.info)(f"captured {len(shapes)} session graphs in {time.perf_counter() - t0:.1f}s")
 
+    def sequence_graph_shapes(self, prefix, suffixes, *, media=False):
+        """Shapes required before any rank stages the sequence or its branches."""
+        if self.bb.midloop is not None:
+            return ()
+        n = len(suffixes)
+        length = len(prefix) + (len(suffixes[0]) if n == 1 else 0)
+        L = _rung(self.seq_ladder, length)
+        if L is None or (n > 1 and L > self.kmax):
+            return ()
+        keys = [("mseq" if media else "seq", L)]
+        if n > 1:
+            for i in range(0, n, self.bmax):
+                chunk = suffixes[i:i + self.bmax]
+                shape = self._branch_shape(len(chunk), max(map(len, chunk)))
+                if shape is None:
+                    return ()
+                keys.append(("branch", *shape))
+        return keys
+
+    def capture_graph_key(self, key):
+        self.capture(key[1])
+
     @torch.inference_mode()
     def run(self, prefix: list[int], suffixes: list[list[int]], lazy: bool = True):
         """Final-norm hidden states [n_branches, hidden] at the last token of every branch, or None when a
@@ -917,26 +942,17 @@ class RequestGraphs(FlatGraphs):
 
         Every graph the request needs is captured before any of its data is staged: capturing runs the
         graph body on the shared buffers and would overwrite the request's lengths and the prefix state."""
-        if self.bb.midloop is not None:   # midloop: the flat graphs only
+        keys = self.sequence_graph_shapes(prefix, suffixes)
+        if not keys or not all(self._have(shape, lazy) for shape in keys):
             return None
         n = len(suffixes)
+        L = keys[0][1]
         if n == 1:
-            seq = prefix + suffixes[0]
-            L = _rung(self.seq_ladder, len(seq))
-            if L is None or not self._have(("seq", L), lazy):
-                return None
-            self._stage_sequence(seq, L)
+            self._stage_sequence(prefix + suffixes[0], L)
             self.graphs[("seq", L)].replay()
             return self.out[:1].clone()
-        L = _rung(self.seq_ladder, len(prefix))
-        if L is None or L > self.kmax:
-            return None
         chunks = [suffixes[i: i + self.bmax] for i in range(0, n, self.bmax)]
-        shapes = [self._branch_shape(len(c), max(len(s) for s in c)) for c in chunks]
-        if any(sh is None for sh in shapes):
-            return None
-        if not all(self._have(s, lazy) for s in [("seq", L)] + [("branch", B, Wd) for B, Wd in shapes]):
-            return None
+        shapes = [shape[1:] for shape in keys[1:]]
         self._stage_sequence(prefix, L)
         self.graphs[("seq", L)].replay()
         return self._run_branches(chunks, shapes)
@@ -1788,21 +1804,16 @@ class RequestGraphs(FlatGraphs):
         """As `run`, for a prefix holding images or videos: the vision tower and the embedding run eagerly, the
         decoder from the graphs with the M-RoPE positions of the prefix; suffix tokens continue at position
         P + offset."""
-        if self.bb.midloop is not None:   # midloop: the flat graphs only
+        keys = self.sequence_graph_shapes(prefix, suffixes, media=True)
+        if not keys or not all(self._have(shape, lazy) for shape in keys):
             return None
         n, P = len(suffixes), len(prefix)
         dev = self.device
         N = self.ids_seq.shape[0]
         seq = prefix + suffixes[0] if n == 1 else prefix
-        L = _rung(self.seq_ladder, len(seq))
-        if L is None or (n > 1 and L > self.kmax):
-            return None
+        L = keys[0][1]
         chunks = [suffixes[i: i + self.bmax] for i in range(0, n, self.bmax)] if n > 1 else []
-        shapes = [self._branch_shape(len(c), max(len(s) for s in c)) for c in chunks]
-        if any(sh is None for sh in shapes):
-            return None
-        if not all(self._have(s, lazy) for s in [("mseq", L)] + [("branch", B, Wd) for B, Wd in shapes]):
-            return None
+        shapes = [shape[1:] for shape in keys[1:]]
         ids = torch.tensor(seq, dtype=torch.long, device=dev)
         h = self.bb.encode_vision(ids, self.lm.embed_tokens(ids), [vision], graphs=self.bb.vision_graphs(),
                                   host_ids=seq)
@@ -2170,6 +2181,8 @@ class RequestGraphs(FlatGraphs):
                 body()
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:
+            if world() > 1:
+                raise
             log.warning("CUDA graph %s not captured (%s: %s); that shape runs eagerly", key, type(exc).__name__,
                         str(exc)[:200])
             self.failed.add(key)

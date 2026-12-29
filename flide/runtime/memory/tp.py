@@ -14,13 +14,24 @@ from .checkpoint import PrefixCheckpoint
 from .block_pool import BlockPool
 
 
+def capture_graphs(graphs, method, args, kwargs):
+    """Capture before any rank replays. Only method arguments or shape IDs cross the pipe."""
+    if method == "capture_keys":
+        for key in args:
+            graphs.capture_graph_key(key)
+    else:
+        return getattr(graphs, method)(*args, **kwargs)
+
+
 def worker_memory(bb, command, *args):
     """Synchronous startup operations. No weight or activation tensors cross the pipe."""
     if command == "layout":
         return bb.memory_spec(*args)
     if command == "graph_keys":
         graphs = bb.request_graphs()
-        return graphs.captured_flat_keys() if graphs is not None else set()
+        if args:
+            capture_graphs(graphs, *args)
+        return graphs.captured_flat_keys() if graphs is not None else None
     if command == "profile":
         from .capacity import profile_batch
         spec, tokens, limit, index_bytes = args
