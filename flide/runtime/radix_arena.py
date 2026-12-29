@@ -1282,7 +1282,7 @@ class RadixKVArena:
                             self._demote_protected(keep_id=node.node_id)
                     else:
                         _free_kv_payload(kv_payload)
-                else:
+                elif kv_payload is not node.kv_payload:
                     # The node already owns its KV payload, a longer prefix through it holds it, or physical pools are
                     # used: free the duplicate payload.
                     _free_kv_payload(kv_payload)
@@ -1569,8 +1569,9 @@ class RadixKVArena:
         return entry, pos, handle.verified_tokens
 
     @_with_id_lock
-    def insert(self, entry: Entry, parent: Entry | None = None, media_keys=None, precomputed_hashes=None) -> None:
-        """SessionCache-compatible insert delegating to the Patricia trie."""
+    def insert(self, entry: Entry, parent: Entry | None = None, media_keys=None,
+               precomputed_hashes=None) -> Entry | None:
+        """Publish a save and return the entry to pin for replay, or None if the save was rejected."""
         if not entry.states:
             _free_kv_payload(entry.kv)
             return
@@ -1597,9 +1598,19 @@ class RadixKVArena:
             prev = precomputed_hashes[page - 1] if page else b""
             tail = tokens[page * self.page_size:pos].tobytes()
             self._partial_ends[res.node_id] = (pos, prev, tail, precomputed_hashes[page])
+        if isinstance(entry.kv, ArenaRows):
+            # A duplicate save released its newly allocated rows. Pin the node's surviving rows instead.
+            kv = res.kv_payload
+            if not isinstance(kv, ArenaRows) or not kv.rows:
+                return None
+            if kv is not entry.kv:
+                if pos not in res.mark_states:
+                    return None
+                entry = Entry(entry.tokens, {pos: res.mark_states[pos]}, kv)
         if res.compat_entry_ids:
             res.compat_entry_ids &= self.pinned
         res.compat_entry_ids.add(id(entry))
+        return entry
 
     @_with_id_lock
     def clear(self) -> None:

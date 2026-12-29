@@ -129,6 +129,14 @@ class PackedBatch:
 PACKED_INPUT_BYTES = 4 * 8 + 4 * 4
 
 
+def context_kv(buffer, rows, k, v):
+    """One layer's contiguous K and V, optionally in a shared group buffer."""
+    if buffer is None:
+        return k.new_empty((rows, *k.shape[1:])), v.new_empty((rows, *v.shape[1:]))
+    width = k.shape[1] * k.shape[2]
+    return buffer[:2 * rows * width].view(2, rows, *k.shape[1:]).unbind()
+
+
 def pack(jobs: Sequence[Job], device, *, indexed_context=False, input_buffer=None) -> PackedBatch:
     """`jobs` as one stream on `device`, in the order the module docstring shows. ValueError for a job it cannot
     pack: an empty prefix or branch, a resume outside the prefix, a session with images or with block attention, set

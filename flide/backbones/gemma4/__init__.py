@@ -30,7 +30,7 @@ from transformers import AttentionInterface
 from ... import lora
 from ...formats.base import FINAL
 from ...kernels import attention as attn_kernel
-from ..pack import PACKED_INPUT_BYTES, PackedBatch
+from ..pack import PACKED_INPUT_BYTES, PackedBatch, context_kv
 from ...runtime.memory.workspace import with_workspace
 from ..base import Backbone, stamp_eps
 from ..load import holds_vision, read_whole
@@ -38,7 +38,7 @@ from .meta import _Meta, vision_runs, window_ranges
 from .fused import DENSE_KEYS, FusedDecoder
 from .. import quant
 from ..quant import Slot
-from ...states import KVArena
+from ...states import ArenaRows, KVArena
 from ...runtime.memory.spec import AttentionSpec, MemorySpec
 
 IMPL = "flide"
@@ -61,23 +61,30 @@ class _Ctx:
     save point, a sliding layer's of the last `window` positions only (all a later query can see). Keys-shared layers
     read the context of the layer they share with."""
 
-    def __init__(self, b: PackedBatch, window: int):
+    def __init__(self, b: PackedBatch, window: int, workspace=None):
         self.b = b
         self.window = window
         self.shared: dict[str, tuple] = {}
+        self.buffers = workspace.grouped_kv(b.ctx["len"]) if workspace is not None else {}
 
     def keys(self, module, k: torch.Tensor, v: torch.Tensor):
         if module.is_kv_shared_layer:
             return self.shared[module.layer_type]
         b, C, Tp, i = self.b, self.b.ctx, self.b.n_prefix_tokens, module.layer_idx
         # a sliding layer's saves leave older rows unwritten; zeros there, as a query tile can span them
-        new = k.new_zeros if module.is_sliding and b.resumes else k.new_empty
-        Kc, Vc = new((C["len"],) + k.shape[1:]), new((C["len"],) + v.shape[1:])
+        buffer = self.buffers.get("sliding" if module.is_sliding else "full")
+        Kc, Vc = context_kv(buffer, C["len"], k, v)
+        if module.is_sliding and b.resumes:
+            Kc.zero_()
+            Vc.zero_()
         Kc.index_copy_(0, C["index"], k[:Tp])
         Vc.index_copy_(0, C["index"], v[:Tp])
         for j, entry, start in b.resumes:
-            K0, V0 = entry.kv[i]
             c = C["start"][j] + start
+            if isinstance(entry.kv, ArenaRows):
+                entry.kv.read_into(i, Kc, Vc, c)
+                continue
+            K0, V0 = entry.kv[i]
             Kc[c - K0.shape[0]: c].copy_(K0)
             Vc[c - V0.shape[0]: c].copy_(V0)
         for j, marks in b.marks.items():
@@ -408,7 +415,8 @@ class Gemma4(Backbone):
             return self._block_meta(tok, ranges, batch, ids)
         ctx = k1 = None
         if batch is not None and batch.ctx is not None:
-            ctx, k1 = _Ctx(batch, self.config.sliding_window or 0), batch.ctx["meta"]
+            ctx = _Ctx(batch, self.config.sliding_window or 0, getattr(self, "layer_workspace", None))
+            k1 = batch.ctx["meta"]
         sl_tok, full_ranges, sl_k1 = tok, ranges, k1
         if self.bidir:
             runs = vision_runs(ids, self.placeholders)
@@ -498,8 +506,7 @@ class Gemma4(Backbone):
             shape = (heads, a.head_dim)
             window = int(self.config.sliding_window or 0) if a.is_sliding else None
             layers.append(AttentionSpec(i, shape, window))
-        return MemorySpec(self.dtype, tuple(layers),
-                          workspace=((PACKED_INPUT_BYTES + width * self.dtype.itemsize, 0, 0),), packed_inputs=True)
+        return MemorySpec.grouped(self.dtype, layers, PACKED_INPUT_BYTES + width * self.dtype.itemsize)
 
     def kv_arena(self, nbytes: int):
         return KVArena.from_spec(self.memory_spec(), nbytes, self.device)

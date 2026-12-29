@@ -16,13 +16,15 @@ from flide.states import Entry
 
 def test_workspace_reuses_only_valid_table_prefixes():
     pool = SimpleNamespace(block_bytes=256, workspace_blocks=0)
-    ws = LayerWorkspace("cpu", 16384, pool, ((64, 0, 0),), packed_inputs=True)
+    ws = LayerWorkspace("cpu", 16384, pool, ((64, 0, 0),), packed_inputs=True,
+                        input_tokens=2, index_bytes=256)
     ids = (20, 40, 37, 8)
 
     def upload(blocks, n, columns=48):
-        with ws.borrow(1, 1):
+        with ws.borrow(columns // PACKED_INPUT_BYTES, 1):
             ws.input_buffer(columns).fill_(13)
             table = ws.block_table((1,), ((blocks, 0, n),))
+            assert table.data_ptr() == ws.indices.data_ptr()
             assert table.tolist() == [1, *blocks[:n]]
             return ws.table_uploaded_bytes
 
@@ -30,14 +32,15 @@ def test_workspace_reuses_only_valid_table_prefixes():
     assert upload(ids, 4) == 20  # only two new page IDs
     assert upload(tuple(list(ids)), 4) == 20
     assert ws.table_reused_bytes == 32
-    # An unrelated scratch allocation invalidates the whole table.
+    # Both scratch and changing input shapes leave the resident table intact.
     with ws.borrow(1, 1):
         ws.offset = 0
         ws.empty(256, device=ws.storage.device, dtype=torch.uint8).zero_()
-    assert upload(ids, 4) == 40
-    assert upload((1, 2, 3, 4), 4) == 56
-    assert upload((1, 2, 3, 7), 4) == 60  # only the changed last page
-    assert upload(ids, 4, columns=96) == 80
+    assert upload(ids, 4) == 20
+    assert upload(ids, 4, columns=96) == 20
+    assert upload((1, 2, 3, 4), 4) == 36
+    assert upload((1, 2, 3, 7), 4) == 40  # only the changed last page
+    assert upload(ids, 4, columns=96) == 56
 
 
 def test_budget_for_shared_cuts_and_cow():
@@ -50,6 +53,43 @@ def test_budget_for_shared_cuts_and_cow():
     assert shared.writes == 4096 + 2048 % 90
     assert shared.runs == 3
     assert chunk_map_bytes(8192, 90, 2048) == 376 + 2048 * 8
+
+
+def test_fixed_inputs_indices_and_scratch_are_disjoint_across_chunks():
+    from flide.runtime.memory.budget import WorkspaceCapacityError
+
+    pool = SimpleNamespace(block_bytes=256, workspace_blocks=0)
+    ws = LayerWorkspace("cpu", 16384, pool, ((64, 0, 0),), packed_inputs=True,
+                        input_tokens=16, index_bytes=256)
+    assert ws.inputs.nbytes + ws.indices.nbytes + ws.scratch.nbytes == ws.allocated_bytes
+    pages = tuple(range(80))
+    with ws.borrow(16, 1):
+        for tokens, count in ((16, 1), (12, 3), (8, 3)):
+            inputs = ws.input_buffer(tokens * PACKED_INPUT_BYTES).fill_(13)
+            table = ws.block_table((1,), ((pages, 0, count),))
+            slots = ws.slot_mapping(tokens).fill_(41)
+            assert inputs.data_ptr() == ws.inputs.data_ptr()
+            assert table.data_ptr() == ws.indices.data_ptr()
+            assert slots.data_ptr() == ws.slots.data_ptr()
+            ws.scratch.fill_(99)
+            assert inputs.eq(13).all() and slots.eq(41).all()
+            assert table.tolist() == [1, *pages[:count]]
+        assert ws.table_uploaded_bytes == 16
+        assert ws.table_reused_bytes == 24
+        # Fill past the usual slot location and use the remaining space for
+        # a small write. A longer write must not reach the scratch region.
+        ws.input_buffer(48)
+        table = ws.block_table((1,), ((pages, 0, 59),))
+        with pytest.raises(WorkspaceCapacityError, match="available 256"):
+            ws.slot_mapping(3)
+        slots = ws.slot_mapping(2).fill_(42)
+        assert slots.data_ptr() == table.data_ptr() + table.nbytes
+        assert table.tolist() == [1, *pages[:59]] and ws.scratch.eq(99).all()
+        assert ws.index_bytes == 256
+        with pytest.raises(WorkspaceCapacityError, match="packed input"):
+            ws.input_buffer(ws.input_capacity + 1)
+    with pytest.raises(WorkspaceCapacityError, match="input rows"), ws.borrow(17, 1):
+        pytest.fail("oversize inputs must be rejected before the forward")
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(

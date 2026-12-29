@@ -1,4 +1,7 @@
+from types import SimpleNamespace
+
 import pytest
+import torch
 
 from flide.runtime.memory.budget import WorkspaceCapacityError
 from flide.runtime.memory.capacity import DeviceProfile, plan_capacity
@@ -73,3 +76,219 @@ def test_model_context_applies_per_path_before_launch():
     eng._check_context(Plan([2]*62, [[3, 4], [5, 6]], (Read(None),)))
     with pytest.raises(WorkspaceCapacityError, match="context limit 64"):
         eng._check_context(Plan([2]*62, [[3, 4], [5, 6, 7]], (Read(None),)))
+
+
+def _profile_engine(monkeypatch, *, budget=64, requested=None, model_limit=4096, chunk=0, tp=False,
+                    workspace_peak=0, oom_above=None):
+    """Use the real planner and CPU pools, faking only the device measurements."""
+    from flide.runtime.engine import Engine
+    from flide.runtime.memory import AttentionSpec, MemorySpec, RecurrentSpec
+
+    eng = Engine.__new__(Engine)
+    eng.budget, eng._budget_given = budget, False
+    eng._requested_tokens, eng._model_context = requested, model_limit
+    eng.sessions, eng.prefill_chunk, eng._tp_pool = None, chunk, tp
+    eng.backbone = SimpleNamespace(device=torch.device("cpu"), chunked_prefill=bool(chunk))
+    layers = (RecurrentSpec(1, (1, 8, 8), (3, 16)),) if chunk else ()
+    eng._memory_spec = MemorySpec(torch.bfloat16, (AttentionSpec(0, (1, 8)),), layers,
+                                  workspace=((128, 0, 0),), packed_inputs=True)
+    probes = []
+
+    def probe(bb, spec, tokens, limit, *, index_bytes=0):
+        probes.append((tokens, limit))
+        bb.probed_index_bytes = index_bytes
+        if oom_above is not None and tokens > oom_above:
+            raise torch.OutOfMemoryError("probe exceeds device capacity")
+        return tokens * 256, {"workspace_peak_bytes": workspace_peak}
+
+    def profile_shards(spec, tokens, limit, *, index_bytes=0):
+        return probe(eng.backbone, spec, tokens, limit, index_bytes=index_bytes), [
+            (3 << 20, 4 << 20, tokens * 512, workspace_peak)]
+
+    eng.backbone.profile_shards = profile_shards
+    eng.backbone.install_shards = lambda spec, budget, install: install(budget)
+    monkeypatch.setattr("flide.runtime.memory.capacity.profile_batch", probe)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (3 << 20, 4 << 20))
+    return eng, probes
+
+
+@pytest.mark.parametrize("manual", [None, 1 << 20])
+@pytest.mark.parametrize("tp", [False, True])
+@pytest.mark.parametrize("requested,expected", [(512, 512), (16384, 4096), (32, 64)])
+def test_probe_covers_indivisible_request_and_packed_budget(monkeypatch, manual, tp, requested, expected):
+    eng, probes = _profile_engine(monkeypatch, requested=requested, tp=tp)
+    eng._plan_runtime_pool(manual, (0, 0), (0, 0))
+    assert probes == [(expected, 4096 + expected * 128 if manual else None)]
+    profile = eng.pool_profile
+    assert profile["sample_tokens"] == profile["max_forward_tokens"] == expected
+    assert profile["tp_size"] == (2 if tp else 1)
+    assert profile["transient_peak_bytes"] == expected * 256
+    if tp:
+        assert profile["rank_available_bytes"][1] == (3 << 20) - expected * 512 - profile["safety_bytes"]
+
+
+def test_large_request_probe_can_rule_out_manual_budget_on_another_rank(monkeypatch):
+    eng, probes = _profile_engine(monkeypatch, requested=4096, tp=True)
+    with pytest.raises(WorkspaceCapacityError, match="available on rank 1"):
+        eng._plan_runtime_pool(2 << 20, (0, 0), (0, 0))
+    assert [tokens for tokens, _ in probes] == [4096]
+
+
+@pytest.mark.parametrize("manual", [None, 1 << 20])
+@pytest.mark.parametrize("tp", [False, True])
+def test_chunk_probe_covers_one_forward_not_whole_history(monkeypatch, manual, tp):
+    eng, probes = _profile_engine(monkeypatch, requested=4096, chunk=128, tp=tp)
+    eng._plan_runtime_pool(manual, (0, 0), (0, 0))
+    assert len(probes) == 1
+    assert 130 <= probes[0][0] == eng._pool_plan.max_forward < 256
+    assert eng._pool_plan.max_prefix == 4095
+    assert eng.backbone.probed_index_bytes == eng._pool_plan.budget.index_bytes > 0
+
+
+def test_unset_request_bound_probes_rounded_capacity_and_caps_extra_scratch(monkeypatch):
+    eng, probes = _profile_engine(monkeypatch, budget=65, workspace_peak=32768)
+    eng._plan_runtime_pool(None, (0, 0), (0, 0))
+    # The theoretical three scratch pages fit 96 tokens. Additional measured
+    # scratch cannot safely fund a longer forward with unmeasured activations.
+    assert probes == [(96, None)]
+    ws = eng.backbone.layer_workspace
+    assert ws.storage.nbytes == 32768
+    assert ws.token_limit(ws.storage.nbytes) == eng._pool_plan.max_forward == 96
+    assert eng._pool_plan.max_prefix == 95
+    with pytest.raises(WorkspaceCapacityError, match="profiled limit 96"):
+        with ws.borrow(97, 1):
+            pass
+
+
+def test_automatic_budget_oom_stops_at_unsplittable_floor(monkeypatch):
+    eng, probes = _profile_engine(monkeypatch, budget=256, requested=192, oom_above=160)
+    with pytest.raises(torch.OutOfMemoryError, match="probe exceeds"):
+        eng._plan_runtime_pool(None, (0, 0), (0, 0))
+    assert probes == [(256, None), (192, None)]
+
+
+def test_metadata_is_inside_workspace_budget():
+    from flide.runtime.memory.budget import MemoryBudget, PoolSpec
+
+    blocks = PoolSpec(1, 1024)
+    budget = MemoryBudget(1024, workspace_blocks=blocks, input_tokens=20, index_bytes=64)
+    assert budget.planned_bytes == 1024
+    with pytest.raises(ValueError, match="exceed the workspace"):
+        MemoryBudget(1024, workspace_blocks=blocks, input_tokens=20, index_bytes=72)
+    with pytest.raises(ValueError, match="multiple of eight"):
+        MemoryBudget(1024, workspace_blocks=blocks, index_bytes=4)
+
+
+@pytest.mark.parametrize("minimum", [None, 64])
+@pytest.mark.parametrize("chunk", [0, 64])
+def test_fixed_inputs_and_maps_charge_only_their_own_bytes(minimum, chunk):
+    from flide.runtime.memory.attention_metadata import PackedMaps, chunk_map_bytes
+    from flide.runtime.memory.workspace import layer_bytes
+
+    layout = ((112, 512, 0), (128, 0, 32))
+    cap = capacity(indexed=True, minimum=minimum, chunk=chunk, layout=layout, tokens=256)
+    budget = cap.budget
+    scratch = budget.workspace_blocks.capacity * budget.workspace_blocks.unit_bytes
+    assert budget.input_tokens == cap.max_forward
+    assert budget.index_bytes % 8 == 0
+    assert bool(budget.index_bytes) == bool(minimum or chunk)
+    assert layer_bytes(layout, cap.max_forward, 1) + budget.index_bytes <= scratch
+    assert layer_bytes(layout, cap.max_forward + 1, 1) + budget.index_bytes > scratch
+    assert cap.max_levels == (scratch - 4096 - 48 * cap.max_forward - budget.index_bytes) // (64 + 512)
+    if minimum:
+        hit = PackedMaps.prefix(cap.max_prefix, cap.max_prefix, (), 16)
+        assert hit.nbytes <= budget.index_bytes
+    if chunk:
+        assert chunk_map_bytes(cap.max_prefix, 16, chunk) <= budget.index_bytes
+    limited = cap.after_profile(128, chunk)
+    assert limited.max_forward == limited.budget.input_tokens == min(cap.max_forward, 128)
+    assert limited.budget.planned_bytes == budget.planned_bytes
+
+
+def test_last_chunk_fits_with_exact_map_budget():
+    from flide.runtime.memory.attention_metadata import chunk_map_bytes
+
+    # Eight data pages plus two recurrent blocks. The 66-token compute
+    # needs 12544 B, and one page header, eight page IDs and 64 writes
+    # need 552 B. The remaining 216 B stay in the rounded workspace.
+    options = dict(indexed=True, layout=((128, 0, 0),), chunk=64, block=1024, tokens=128,
+                   requested=129, model_limit=512, accumulator_bytes=512)
+    total = (10 + 13) * 1024 + 512
+    cap = capacity(available=total, **options)
+    assert cap.max_prefix == 128 and cap.max_forward >= 66
+    assert cap.budget.index_bytes == chunk_map_bytes(128, 16, 64) == 552
+    assert cap.budget.planned_bytes == total
+    with pytest.raises(WorkspaceCapacityError, match="history"):
+        capacity(available=total - 1, **options)
+
+
+def test_minimum_table_fits_one_partial_prefix_hit():
+    from flide.runtime.memory.attention_metadata import PackedMaps
+
+    # Seven scratch blocks leave exactly 16 bytes for the longest possible
+    # partial hit: a header, a live span and the only physical KV page.
+    options = dict(indexed=True, chunk=0, minimum=16, block=1024, available=10 * 1024, requested=32)
+    cap = capacity(layout=((64, 1008, 0),), **options)
+    assert cap.budget.index_bytes == PackedMaps.prefix(17, 16, (), 16).nbytes == 16
+    with pytest.raises(WorkspaceCapacityError, match="history"):
+        capacity(layout=((64, 1016, 0),), **options)
+
+
+def test_tight_pool_can_still_save_a_prefix_below_the_batch_budget():
+    from flide.runtime.memory.attention_metadata import PackedMaps
+
+    cap = capacity(indexed=True, layout=((128, 0, 0),), chunk=0, minimum=128,
+                   available=32 * 8192, tokens=8192)
+    assert 129 <= cap.max_forward < 8192
+    assert PackedMaps.prefix(128, 0, (128,), 16).nbytes <= cap.budget.index_bytes
+
+
+@pytest.mark.parametrize("minimum", [None, 64])
+def test_grouped_layout_reserves_inputs_without_block_tables(minimum):
+    from flide.runtime.memory import AttentionSpec, MemorySpec
+    from flide.runtime.memory.block_pool import BlockPool
+
+    spec = MemorySpec.grouped(torch.float32, [AttentionSpec(0, (1, 8))], 128)
+    cap = BlockPool.capacity_plan(spec, 1 << 20, minimum, tokens=256, chunk=0,
+                                  model_limit=1024, requested=None)
+    assert cap.budget.input_tokens == cap.max_forward == 256
+    assert cap.budget.index_bytes == 0
+    assert cap.budget.workspace_blocks.capacity * 4096 == 4096 + 256 * (128 + (64 if minimum else 0))
+
+
+@pytest.mark.parametrize("index_bytes", [0, 256])
+def test_profile_shards_measure_the_same_fixed_regions_once(monkeypatch, index_bytes):
+    from flide.runtime.memory import MemorySpec
+    from flide.runtime.memory.tp import worker_memory
+    from flide.runtime.memory.workspace import reuse_workspace
+    from flide.runtime.tp import TPBackbone
+
+    class Probe:
+        device = torch.device("cpu")
+
+        @reuse_workspace
+        def forward(self, batch, *, scratch):
+            assert scratch.input_tokens == batch.n_tokens == 16
+            assert scratch.index_capacity == index_bytes
+            assert batch.input_ids.data_ptr() == scratch.inputs.data_ptr()
+            scratch.empty(16, 16, device=self.device, dtype=torch.uint8)
+
+    class Ranks:
+        _local = Probe()
+
+        def _memory(self, command, *args, local):
+            assert args[3] == index_bytes
+            return local(), [worker_memory(Probe(), command, *args)]
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 100)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: 300)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (8192, 16384))
+    spec = MemorySpec(torch.float32, (), workspace=((64, 0, 0),), packed_inputs=True)
+    (peak, stats), ranks = TPBackbone.profile_shards(Ranks(), spec, 16, None, index_bytes=index_bytes)
+    assert peak == 200 and ranks == [(8192, 16384, 200, 1024)]
+    assert stats["workspace_peak_bytes"] == stats["operator_peak_bytes"]["forward"] == 1024

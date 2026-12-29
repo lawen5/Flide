@@ -158,7 +158,7 @@ def test_packed_columns_survive_scratch_rewind():
     from flide.formats.base import Read
 
     class Model:
-        layer_workspace = LayerWorkspace("cpu", 4096, packed_inputs=True)
+        layer_workspace = LayerWorkspace("cpu", 4096, packed_inputs=True, input_tokens=16)
 
         @reuse_workspace
         def layer(self, scratch=torch):
@@ -182,6 +182,99 @@ def test_packed_columns_survive_scratch_rewind():
         for field in ("input_ids", "positions", "job", "branch", "key_ranges"):
             torch.testing.assert_close(getattr(got, field), getattr(expected, field))
     assert ws.stats()["input_uses"] == 3 and ws.overflows == 0
+
+
+def test_prefix_hit_graph_shares_eager_inputs_and_block_table(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from flide.backbones.pack import PACKED_INPUT_BYTES, Job, pack
+    from flide.backbones.qwen35.gdn_io import GatedDeltaIO
+    from flide.backbones.qwen35.prefix_hit_graphs import PrefixHitGraphs
+    from flide.formats.base import Read
+    from flide.runtime.memory.checkpoint import PrefixCheckpoint
+    from flide.states import Entry
+
+    pool = SimpleNamespace(block_bytes=256, workspace_blocks=0, device="cpu", layers={0: 0},
+                           rows=64, storage=torch.empty(8, 256))
+
+    def workspace():
+        return LayerWorkspace("cpu", 16384, pool, ((64, 0, 0),), packed_inputs=True,
+                              input_tokens=16, index_bytes=256)
+
+    def forward(batch):
+        io = batch.cache["state_io"]
+        if batch.cache.get("hit_graph"):
+            for field in ("input_ids", "positions", "job", "branch", "key_ranges"):
+                assert getattr(batch, field).untyped_storage() is bb.layer_workspace.inputs.untyped_storage()
+            assert io.block_table.data_ptr() == bb.layer_workspace.indices.data_ptr()
+        else:
+            io.packed(batch, bb.layer_workspace)
+        return {"ids": batch.input_ids, "pages": io.block_table, "state": io.mapping}
+
+    bb = SimpleNamespace(device="cpu", layer_workspace=workspace(), forward=forward,
+                         _gdn_layout=lambda batch: {}, _attn_meta=lambda batch: None)
+    captures = []
+
+    # The fake graph writes all captured scratch. Its output views expose
+    # exactly what the captured kernels would read after another pack().
+    def capture():
+        captures.append(bb.layer_workspace)
+        return SimpleNamespace(replay=bb.layer_workspace.scratch.zero_)
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", capture)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph", lambda graph, **kw: nullcontext())
+    graphs = PrefixHitGraphs()
+
+    def run(token, blocks, n=8):
+        ws = bb.layer_workspace
+        mark = PrefixCheckpoint(pool, 128, None, blocks)
+        entry = Entry([1] * 128, {128: mark}, {})
+        job = Job(entry.tokens, [[token] * n], [(Read(None),)], start=128, resume=entry)
+        with ws.borrow(n, 0):
+            batch = pack([job], "cpu", indexed_context=True, input_buffer=ws.input_buffer(n * PACKED_INPUT_BYTES))
+            io = batch.cache["state_io"] = GatedDeltaIO(pool, [mark], {})
+            result = graphs.run(bb, batch, io) if n == 8 else bb.forward(batch)
+            assert result["ids"].tolist() == [token] * n
+            assert result["pages"].tolist() == [1, *blocks[1:]]
+            assert result["state"].item() == blocks[0]
+
+    run(1, (0, 7, 3))  # warmup
+    run(2, (0, 7, 3))  # capture
+    run(3, (2, 7, 4), n=16)  # eager changes the final page
+    run(4, (1, 7, 4))  # replay reads the same table and a different GDN state
+    run(5, (0, 7, 3))  # only the last page needs uploading
+    assert graphs.replays == 3 and bb.layer_workspace.table_uploaded_bytes == 12 + 4 + 4
+    assert captures == [bb.layer_workspace]
+    bb.layer_workspace = workspace()
+    run(6, (2, 5, 3))  # rebinding must never replay the old addresses
+    assert len(captures) == 2 and len(graphs.graphs) == 1
+
+
+@pytest.mark.skipif(not os.getenv("FLIDE_TEST_KNOWLINE") or not torch.cuda.is_available(),
+                    reason="requires CUDA and KnowLine weights")
+def test_alternating_prefix_hit_graph_and_eager_forward():
+    from flide.runtime.engine import Engine, Plan, Read
+
+    eng = Engine(os.environ["FLIDE_TEST_KNOWLINE"], format="knowline", device="cuda:0",
+                 experimental_prefix_tree=True, session_cache_gb=0.2, budget=2048,
+                 backbone_options={"cuda_graphs": True})
+    ws = eng.backbone.layer_workspace
+    prefix = list(range(1024))
+    short = Plan(prefix, [[7] * 8], (Read(None),))
+    long = Plan(prefix, [[8] * 129], (Read(None),))  # above the hit graph limit
+    eng.run_plans([short])  # populate the prefix
+    eng.run_plans([short])  # warm up the hit shape
+    expected_short = eng.run_plans([short])[0]
+    expected_long = eng.run_plans([long])[0]
+    uploaded = ws.table_uploaded_bytes
+    reused = ws.table_reused_bytes
+    assert eng.run_plans([short])[0] == expected_short
+    assert eng.hit_graphs.replays == 2
+    assert eng.run_plans([long])[0] == expected_long
+    assert ws.table_uploaded_bytes == uploaded
+    assert ws.table_reused_bytes - reused == 2 * (1 + (len(prefix) + ws.pool.rows - 1) // ws.pool.rows) * 4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -285,7 +378,7 @@ def test_index_storage_preserves_layer_capacity_when_sharing_changes():
     layout = ((64, 32, 8),)
     size = layer_bytes(layout, 2, 1) + 24
     pool = SimpleNamespace(block_bytes=256, workspace_blocks=0)
-    ws = LayerWorkspace("cpu", size, pool, layout, packed_inputs=True)
+    ws = LayerWorkspace("cpu", size, pool, layout, packed_inputs=True, input_tokens=2, index_bytes=24)
     # The actual write has an extra row beyond the admission estimate.
     with ws.borrow(2, 1, index_bytes=16):
         columns = ws.input_buffer(2 * 48)

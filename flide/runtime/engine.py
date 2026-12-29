@@ -595,7 +595,8 @@ class Engine:
         # One terminal checkpoint is a single prefix level plus two dummy rows.
         workspace = ws.blocks_for(chunk + 2)
         history = pool.required(chunk + 1)
-        if (chunk + 2 > ws.token_limit(ws.storage.nbytes)
+        indices = chunk_map_bytes(chunk + 1, pool.rows, chunk) if ws.packed_inputs else 0
+        if (chunk + 2 > ws.token_limit(ws.storage.nbytes, index_bytes=indices)
                 or history > pool.blocks):
             raise ValueError(
                 f"--prefill-chunk {chunk} needs {workspace} workspace blocks and at least "
@@ -616,30 +617,36 @@ class Engine:
                 chunk=chunk, model_limit=self._model_context, requested=self._requested_tokens,
                 workspace_peak=peak)
 
-        # Do not warm a manual budget with an impossible batch. The final
-        # plan still accounts for measured scratch and the external peak.
-        ceiling = capacity(manual) if manual is not None else None
+        # Estimate the largest forward before profiling. Total device memory
+        # is only an upper bound here. Final sizing uses free bytes and the
+        # measured peak on every rank after graphs and warmup.
+        upper = manual if manual is not None else torch.cuda.mem_get_info(dev)[1]
+        floor = chunk + 2
+        if not chunk and self._requested_tokens:
+            floor = max(floor, min(self._requested_tokens, self._model_context or self._requested_tokens))
         while True:
-            sampled = max(2, self.budget, chunk + 2)
+            ceiling = capacity(upper)
+            sampled = ceiling.profile_tokens(self.budget, chunk, self._model_context, self._requested_tokens)
             workspace_limit = None
-            if ceiling is not None:
-                sampled = min(sampled, ceiling.max_forward)
+            if manual is not None:
                 scratch = ceiling.budget.workspace_blocks
                 workspace_limit = scratch.capacity * scratch.unit_bytes
             try:
                 workers = []
+                index_bytes = ceiling.budget.index_bytes
                 if self._tp_pool:
                     (peak, measurements), workers = self.backbone.profile_shards(
-                        self._memory_spec, sampled, workspace_limit)
+                        self._memory_spec, sampled, workspace_limit, index_bytes=index_bytes)
                     measurements["workspace_peak_bytes"] = max(
                         [measurements["workspace_peak_bytes"]] + [w[3] for w in workers])
                 else:
-                    peak, measurements = profile_batch(self.backbone, self._memory_spec, sampled, workspace_limit)
+                    peak, measurements = profile_batch(self.backbone, self._memory_spec, sampled, workspace_limit,
+                                                       index_bytes=index_bytes)
                 break
             except torch.OutOfMemoryError:
-                if self._tp_pool or self._budget_given or self.budget <= max(2, chunk + 2):
+                if self._tp_pool or self._budget_given or self.budget <= floor:
                     raise
-            self.budget = max(2, chunk + 2, self.budget // 2)
+            self.budget = max(floor, self.budget // 2)
             gc.collect()
             torch.cuda.empty_cache()
             log.warning("reduced automatic microbatch budget to %d after profiling OOM", self.budget)
@@ -650,20 +657,22 @@ class Engine:
         profile = DeviceProfile(free, total, peak, graph_bytes, sampled)
         ranks = [profile, *(DeviceProfile(f, t, peak, 0, sampled) for f, t, peak, _ in workers)]
         available, limits = rank_budget(ranks, manual, KEEP)
-        plan = capacity(available, measurements["workspace_peak_bytes"])
+        plan = capacity(available, measurements["workspace_peak_bytes"]).after_profile(sampled, chunk)
         self._pool_plan = plan
         if self._tp_pool:
             self.backbone.install_shards(self._memory_spec, plan.budget, self._init_planned_pool)
         else:
             self._init_planned_pool(plan.budget)
         pool = self.runtime_pool
+        ws = self.backbone.layer_workspace
         self.pool_profile = dict(
             prefix_caching=self.sessions is not None, rank_available_bytes=limits, tp_size=len(ranks),
             mode="manual" if manual is not None else "auto", free_after_warmup=free,
             device_bytes=total, transient_peak_bytes=peak, graph_reserved_bytes=graph_bytes,
             **measurements,
-            workspace_bytes=self.backbone.layer_workspace.allocated_bytes,
-            accumulator_bytes=self.backbone.layer_workspace.accumulator_bytes,
+            workspace_bytes=ws.allocated_bytes, accumulator_bytes=ws.accumulator_bytes,
+            metadata_bytes=ws.metadata_bytes, input_capacity_bytes=ws.input_capacity,
+            index_capacity_bytes=ws.index_capacity, scratch_bytes=ws.scratch.nbytes,
             cache_bytes=pool.nbytes if pool is not None else 0,
             sample_tokens=sampled, safety_bytes=0 if manual is not None else int(total * KEEP),
             budget_bytes=available, max_cold_prefix_tokens=plan.max_prefix,
@@ -892,10 +901,13 @@ class Engine:
             long = dict.fromkeys(self._long(plans), self.prefill_chunk) if chunkable and self.prefill_chunk else {}
         managed = ws is not None and ws.pool is not None
         if managed:
-            # Admitted text already has a per-shape limit. A generic one-level
-            # cap would needlessly split exact hits, which use zero levels.
+            # Full hits use no recurrent levels. Their individual and batch
+            # limits are checked by the packed planner, including offline.
             if reserved is None or any(not item.request.pooled_text for item in reserved.requests):
-                budget = min(budget, max(1, ws.token_limit(ws.storage.nbytes)))
+                exact = pool and sessions and all(
+                    p is None or (p.prefix and sessions.get(i, {}).get("start") == len(p.prefix))
+                    for i, p in enumerate(plans))
+                budget = min(budget, max(1, ws.token_limit(ws.storage.nbytes, 0 if exact else 1)))
 
             # An explicit chunk remains fixed across requests. Cache hits
             # with at most one chunk left can go straight to the final forward.
@@ -930,8 +942,9 @@ class Engine:
             inputs = None
             grouped = self.sessions is not None and self.sessions.store is not None
             if managed and ws.packed_inputs and (indexed or grouped or not any(j.start or j.marks for j in jobs)):
+                context = maps.rows if grouped else (mb.tokens + maps.external if maps.external else 0)
                 writers.enter_context(ws.borrow(mb.tokens, mb.layout.levels if mb.layout else 1,
-                                                mb.tokens + maps.external if maps.external else 0, index_bytes=maps.nbytes))
+                                                context, index_bytes=maps.nbytes))
                 inputs = ws.input_buffer(mb.tokens * PACKED_INPUT_BYTES)
             batch = pack(jobs, self.backbone.device, indexed_context=indexed, input_buffer=inputs)
             # Splitting a plan's branches can leave the piece with the save points reading only early layers.
@@ -1223,16 +1236,16 @@ class Engine:
             )
         return self.sessions.match(plan.prefix)
 
-    def _session_insert(self, entry, plan: Plan | None = None, parent=None) -> None:
+    def _session_insert(self, entry, plan: Plan | None = None, parent=None) -> Entry | None:
         if getattr(self, "experimental_prefix_tree", False) and hasattr(self.sessions, "insert_prefix"):
-            self.sessions.insert(
+            return self.sessions.insert(
                 entry,
                 parent=parent,
                 media_keys=getattr(plan, "media_keys", None) if plan is not None else None,
                 precomputed_hashes=getattr(plan, "_radix_hashes", None) if plan is not None else None,
             )
-            return
         self.sessions.insert(entry, parent=parent)
+        return entry
 
     @property
     def _supports_tree_forward(self) -> bool:
@@ -1531,7 +1544,8 @@ class Engine:
                                      reserved.reads if reserved else None)
                     ws = self.backbone.layer_workspace
                     index_bytes = tree_map_bytes(tree_plan, save_nodes, pool.rows)
-                    if tree_plan.packed_tokens > ws.token_limit(ws.storage.nbytes - index_bytes, len(tree_plan.nodes)):
+                    if tree_plan.packed_tokens > ws.token_limit(ws.storage.nbytes, len(tree_plan.nodes),
+                                                               index_bytes=index_bytes):
                         return {}  # packed scheduling can split this tree before any writes
                     state_stack.enter_context(ws.batch(tree_plan, index_bytes=index_bytes))
                     # The tree fits. Give its unused packed fallback destinations
@@ -1692,7 +1706,7 @@ class Engine:
                 f"KV/state and workspace for {n} tokens exceed the cold prefix limit "
                 f"{bounds.max_prefix} tokens")
         index_bytes = chunk_map_bytes(n, pool.rows, chunk) if ws.packed_inputs else 0
-        limit = ws.token_limit(ws.storage.nbytes - index_bytes)
+        limit = ws.token_limit(ws.storage.nbytes, index_bytes=index_bytes)
         if chunk + 2 > limit or private > pool.blocks:
             raise WorkspaceCapacityError(
                 f"chunked prefill for {n} tokens needs {private} private KV/state blocks plus "
@@ -1759,20 +1773,31 @@ class Engine:
             try:
                 p = _rooted(raw)
                 self._check_context(p)
-                if p.stream is not None or _is_multimodal_plan(p) or not self._resumable(p):
+                if p.stream is not None or _is_multimodal_plan(p):
                     yield RequestPlan(p)
                     continue
-                if self.sessions is not None and getattr(pool, "store", None) is not None:
-                    # Pin every admitted reader before graph or packed writes.
-                    start, node = self.sessions.peek_grouped(
-                        getattr(p, "_radix_tokens", p.prefix), getattr(p, "_radix_hashes", None))
-                    limit = ws.token_limit(ws.storage.nbytes)
-                    if len(p.prefix) - start + max(map(len, p.suffixes)) > limit:
-                        raise WorkspaceCapacityError(f"request exceeds the {limit}-token workspace")
-                    tokens += p.tokens - start
-                    if i and tokens > min(self.budget, limit):
+                resumable = self._resumable(p)
+                if p.prefix and self.sessions is not None and getattr(pool, "store", None) is not None:
+                    # A single resumed job makes pack() build context for every
+                    # prefix in the batch, including jobs that cannot resume.
+                    start, node = 0, None
+                    if resumable:
+                        start, node = self.sessions.peek_grouped(
+                            getattr(p, "_radix_tokens", p.prefix), getattr(p, "_radix_hashes", None))
+                    packed = planner.layout(p.tokens - start, 1, PackedMaps(rows=len(p.prefix)))
+                    if len(p.prefix) - start + max(map(len, p.suffixes)) > packed.limit:
+                        raise WorkspaceCapacityError(
+                            f"cannot stage {len(p.prefix)} KV rows and the request in the layer workspace")
+                    tokens += packed.tokens
+                    slots += 1
+                    maps += packed.maps
+                    cumulative = packed if slots == 1 else planner.layout(tokens, slots, maps)
+                    if i and tokens > min(self.budget, cumulative.limit):
                         return
-                    yield RequestPlan(p, kv_node=node)
+                    yield RequestPlan(p, packed=packed, cumulative=cumulative, kv_node=node)
+                    continue
+                if not resumable:
+                    yield RequestPlan(p)
                     continue
                 mark = self._usable_mark(p) if self.sessions is not None else None
                 n = len(p.prefix)
@@ -2064,7 +2089,7 @@ class Engine:
             if p is None or _is_multimodal_plan(p) or not self._session_ok(p):
                 continue
             fork = 0
-            if reserved and reserved.requests[i].request.pooled_text:
+            if reserved and self.sessions.store is None and reserved.requests[i].request.pooled_text:
                 entry, start, fork = self._planned_match(reserved.requests[i])
             elif getattr(self, "state_pool", None) and not self.prefill_chunk:
                 entry, start, fork = self.sessions.match_boundary(
@@ -2487,12 +2512,16 @@ class Engine:
         # a save in one replay must not take away what a later replay of this round resumes from
         self.sessions.pinned.update(id(it[2]) for it in items.values() if it[2] is not None)
         out, trunks = {}, {}
-        try:
-            self._sflat_rounds(graphs, plans, items, out, trunks)
+        with contextlib.ExitStack() as cleanup:
+            cleanup.callback(self.sessions.unpin)
+            self._sflat_rounds(graphs, plans, items, out, trunks, cleanup)
             if later:
-                items = {}
+                followers = {}
                 for i, (carrier, n) in later.items():
                     entry = trunks.get(carrier)
+                    # A warm carrier may have saved its own longer prefix. Keep the original read pinned.
+                    if carrier in items and items[carrier][3] == n:
+                        entry = items[carrier][2]
                     # the carrier did not run or did not save there (a prefix-tree entry also keeps its marks' states)
                     if entry is None or (len(entry.tokens) != n
                                          and not (self.experimental_prefix_tree and n in entry.states)):
@@ -2501,15 +2530,13 @@ class Engine:
                     self.sessions.hits += 1
                     self.sessions.queried_tokens += len(p.prefix)
                     self.sessions.saved_tokens += n
-                    items[i] = (p.prefix, p.suffixes, entry, n, self.sessions.mark(len(p.prefix), n))
-                self._sflat_rounds(graphs, plans, items, out, trunks)
-        finally:
-            self.sessions.unpin()
+                    followers[i] = (p.prefix, p.suffixes, entry, n, self.sessions.mark(len(p.prefix), n))
+                self._sflat_rounds(graphs, plans, followers, out, trunks, cleanup)
         return out
 
-    def _sflat_rounds(self, graphs, plans, items, out, trunks) -> None:
+    def _sflat_rounds(self, graphs, plans, items, out, trunks, cleanup) -> None:
         """Replay `items` (plan -> session flat item) in rounds that fit, in order: head outputs into `out`, each save
-        point into the cache and into `trunks` (plan -> the Entry it saved)."""
+        point into `trunks` (plan -> live Entry) and eligible saves into the cache."""
         rounds, cur = [], []
         for i in items:
             if cur and graphs.sflat_shape([items[k] for k in cur + [i]]) is None:
@@ -2523,17 +2550,24 @@ class Engine:
             if res is None:
                 continue
             h, snaps = res
-            at = 0
             for i, snap in zip(sel, snaps):
+                for pos, snap in snap or ():
+                    entry = Entry(plans[i].prefix[:pos] if self.sessions.store is not None else plans[i].prefix, *snap)
+                    if self.sessions.store is not None and pos < self.sessions.min_tokens:
+                        # The merge floor can be lower than the cache floor. Only this round owns these rows.
+                        cleanup.callback(entry.kv.free)
+                    else:
+                        entry = self._session_insert(entry, plan=plans[i], parent=items[i][2])
+                        if entry is None:
+                            continue
+                        self.sessions.pinned.add(id(entry))
+                    trunks[i] = entry
+            at = 0
+            for i in sel:
                 n = len(plans[i].suffixes)
                 head = plans[i].branch_reads(0)[0].head
                 out[i] = self.heads[head](h[at: at + n]) if head is not None else h[at: at + n]
                 at += n
-                for pos, snap in snap or ():
-                    entry = Entry(plans[i].prefix[:pos] if self.sessions.store is not None else plans[i].prefix, *snap)
-                    self._session_insert(entry, plan=plans[i], parent=items[i][2])
-                    trunks[i] = entry
-                    self.sessions.pinned.add(id(entry))   # the other plans of its merge group resume from it
 
     def _graph_outputs(self, plan: Plan):
         y = self._graph_hidden(plan)

@@ -1,13 +1,18 @@
 """Startup capacity planning for model-declared GPU workspaces and cache groups."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import torch
 
 from .budget import MemoryBudget, PoolSpec, WorkspaceCapacityError
 from .attention_metadata import chunk_map_bytes
+
+
+# Target one three-span tree row, one run descriptor and one write
+# destination per live token. Admission uses the actual shape and fanout.
+_INDEX_BYTES_PER_TOKEN = 3 * 2 * 4 + 4 * 4 + 8
 
 
 @dataclass(frozen=True)
@@ -31,6 +36,25 @@ class Capacity:
     max_forward: int
     max_levels: int
 
+    def profile_tokens(self, tokens, chunk, model_limit, requested):
+        """Cover both a packed batch and the largest indivisible text path.
+
+        A long prefix may span many chunks. Only its single-forward limit
+        matters here, including a suffix that can exceed the batch budget.
+        Model and format limits apply per request, not to a packed batch.
+        """
+        single = min(self.max_forward, model_limit or self.max_forward, requested or self.max_forward)
+        return min(self.max_forward, max(tokens, chunk + 2, single))
+
+    def after_profile(self, sampled, chunk):
+        # Scratch high-water for several concurrent levels can leave room
+        # for a longer single sequence. External activations were measured
+        # only up to sampled, even when that larger shape fits in scratch.
+        forward = min(self.max_forward, sampled)
+        budget = replace(self.budget, profiled_tokens=sampled, input_tokens=min(self.budget.input_tokens, forward))
+        return replace(self, budget=budget, max_forward=forward, max_levels=min(self.max_levels, forward),
+                       max_prefix=self.max_prefix if chunk else min(self.max_prefix, forward - 1))
+
 
 def rank_budget(profiles, manual, keep):
     """Identical shard layouts use the same physical IDs up to the smallest rank's limit."""
@@ -42,6 +66,19 @@ def rank_budget(profiles, manual, keep):
     return manual if manual is not None else min(limits), limits
 
 
+def _level_limit(layout, limit, budget):
+    """Each live prefix level needs at least one token and its per-level state."""
+    from ...backbones.pack import PACKED_INPUT_BYTES
+
+    row_input = PACKED_INPUT_BYTES if budget.input_tokens else 0
+    scratch = budget.workspace_blocks
+    available = scratch.capacity * scratch.unit_bytes - budget.index_bytes - budget.input_tokens * row_input - 4096
+    for row, state, _ in layout:
+        if row - row_input + state > 0:
+            limit = min(limit, available // (row - row_input + state))
+    return limit
+
+
 def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens,
                   chunk, model_limit, requested, minimum=None, accumulator_bytes=0, workspace_peak=0, indexed=False):
     """Plan separate scratch and history allocations within one upper bound. A non-None minimum enables persistent checkpoints.
@@ -50,9 +87,6 @@ def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens
     scheduler checks actual suffix lengths and simultaneous readers separately.
     """
     from .workspace import layer_bytes, layer_token_limit
-
-    def workspace(n, levels=1):
-        return math.ceil(layer_bytes(layout, n, levels) / block)
 
     def history(n):
         return layers + math.ceil(n / rows)
@@ -68,39 +102,76 @@ def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens
         raise WorkspaceCapacityError(f"FP32 accumulator needs {accumulator_bytes} bytes, budget is {available}")
     count = (available - accumulator_bytes) // block
     levels = min(tokens, state_slots or tokens)
-    # Use actual scratch high-water instead of assuming every input token
-    # simultaneously owns a recurrent state. Keep the one-level bound for
-    # shapes (e.g. a long uninterrupted prefix) not present in the probe.
-    batch = max(workspace(tokens), math.ceil(workspace_peak / block))
-    if chunk and indexed:
-        length = min(count * rows, model_limit or count * rows, requested or count * rows)
-        maps = chunk_map_bytes(length, rows, chunk)
-        floor = math.ceil((layer_bytes(layout, chunk + 2, 1) + maps) / block)
-    else:
-        floor = workspace(chunk + 2 if chunk else max(2, requested or 0))
     required = 0 if minimum is None else history(max(1, minimum))
     if chunk:
         required = max(required, history(max(chunk + 1, (requested or 0) - 1)))
+    target = requested or model_limit
+    desired = count
+    if minimum is None:
+        desired = (history(target) if target else count) if chunk else 0
+    single = chunk + 2 if chunk else max(2, requested or 0)
+    floor_bytes = layer_bytes(layout, single, 1)
+    # Both the layout and the probe include packed inputs. Only the address
+    # tables are additional. One request must be able to read all its pages
+    # and append a full chunk even when the preferred batch does not fit.
+    batch_bytes = max(floor_bytes, layer_bytes(layout, tokens, 1), workspace_peak)
+
+    def indices(scratch, live=0):
+        if not indexed or (minimum is None and not chunk):
+            return 0
+        pages = max(0, min(count - scratch, desired) - layers)
+        length = min(pages * rows, model_limit - 1) if model_limit else pages * rows
+        # A chunk appends every live row to the table. A partial hit can
+        # also carry a live span (two extra int32 words) without a write.
+        if chunk:
+            mandatory = chunk_map_bytes(length, rows, chunk)
+        else:
+            mandatory = (4 * (3 + math.ceil(length / rows)) + 7) & ~7
+        if not live or minimum is None:
+            return mandatory
+        # Allow one int32 ID per physical KV page. A large fanout can
+        # repeat IDs and is split according to its actual PackedMaps.
+        return max(mandatory, (4 * pages + _INDEX_BYTES_PER_TOKEN * live + 7) & ~7)
+
+    def workspace(size, live=0):
+        # Trading one history block for scratch can shrink the page table.
+        # Find the smallest feasible whole-block reservation, including at
+        # the last byte of a tight manual budget.
+        lo = math.ceil(size / block)
+        hi = math.ceil((size + indices(lo, live)) / block)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if mid * block >= size + indices(mid, live):
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
+
+    live = max(tokens, single)
+    floor = workspace(floor_bytes)
+    batch = workspace(batch_bytes, live)
     if count < required + floor:
         raise WorkspaceCapacityError(
             f"pool has {count} blocks, needs at least {required} history and {floor} workspace blocks"
             + (f" for --prefill-chunk {chunk}" if chunk else ""))
     if minimum is None:
         # Reserve enough history for the requested/model length when possible.
-        target = requested or model_limit
-        desired = (history(target) if target else count) if chunk else 0
         scratch = min(max(batch, floor), max(floor, count - desired))
-        data = min(count - scratch, desired)
     else:
         # Constrained budgets run smaller microbatches, never borrow cache
         # pages for an indivisible branch or silently reduce a fixed chunk.
         scratch = min(count - required, max(floor, min(batch, count // 2)))
-        data = count - scratch
-    forward = layer_token_limit(layout, scratch * block)
-    # Actual concurrency can be smaller than the backbone's numerical limit.
-    for row, state, _ in layout:
-        if state:
-            levels = min(levels, (scratch * block - 4096) // (row + state))
+    data = min(count - scratch, desired)
+    if indexed and minimum is not None and scratch < batch:
+        # A tight manual pool may not fit the requested microbatch. Scale
+        # optional writes with the runnable size rather than leaving only
+        # enough indices for reads, which could prevent any future hits.
+        per_token = tuple((row + _INDEX_BYTES_PER_TOKEN, state, kv) for row, state, kv in layout)
+        pages = max(0, data - layers)
+        live = min(live, max(single, layer_token_limit(per_token, scratch * block - pages * 4)))
+    spare = (scratch * block - floor_bytes) // 8 * 8
+    maps = min(spare, indices(scratch, live))
+    forward = layer_token_limit(layout, scratch * block - maps)
     if chunk:
         kv_blocks = data - layers
         prefix = kv_blocks * rows
@@ -115,8 +186,9 @@ def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens
         raise WorkspaceCapacityError(
             f"--max-request-tokens {requested} exceeds the cold text capacity {prefix+1} tokens")
     budget = MemoryBudget(available, state_slots=PoolSpec(data, block),
-                          workspace_blocks=PoolSpec(scratch, block), accumulator_bytes=accumulator_bytes)
-    return Capacity(budget, prefix, forward, levels)
+                          workspace_blocks=PoolSpec(scratch, block), accumulator_bytes=accumulator_bytes,
+                          input_tokens=forward if indexed else 0, index_bytes=maps)
+    return Capacity(budget, prefix, forward, _level_limit(layout, min(levels, forward), budget))
 
 
 def plan_grouped(spec, available, minimum, *, tokens, model_limit, requested, workspace_peak):
@@ -140,9 +212,12 @@ def plan_grouped(spec, available, minimum, *, tokens, model_limit, requested, wo
                     for k in groups}
     reserve = sum((required[k] + 1) * size for k, size in groups.items())
     floor = min(requested, model_limit) if requested and model_limit else requested
-    target = max(workspace_peak, layer_bytes(spec.workspace, max(tokens, floor or 0), 1))
+    # One cold batch can save all its prefixes. A cache hit can use bytes
+    # left over from shorter live projections to stage more history.
+    length = max(tokens, floor or 0)
+    target = max(workspace_peak, layer_bytes(spec.workspace, length, 1, length if groups else 0))
     scratch = min((available - reserve) // unit, math.ceil(target / unit))
-    forward = layer_token_limit(spec.workspace, scratch * unit)
+    forward = layer_token_limit(spec.workspace, scratch * unit, include_stream=bool(groups))
     if forward < max(2, floor or 0) or scratch * unit < workspace_peak:
         raise WorkspaceCapacityError(
             f"pool budget {available} bytes cannot fit {reserve} KV bytes and "
@@ -150,12 +225,14 @@ def plan_grouped(spec, available, minimum, *, tokens, model_limit, requested, wo
     extra = available - reserve - scratch * unit
     pages = tuple((k, PoolSpec(required[k] + int(extra * shares[k]) // size, size))
                   for k, size in groups.items())
-    budget = MemoryBudget(available, workspace_blocks=PoolSpec(scratch, unit), page_groups=pages)
-    return Capacity(budget, min(forward, model_limit or forward) - 1, forward, tokens)
+    budget = MemoryBudget(available, workspace_blocks=PoolSpec(scratch, unit), page_groups=pages,
+                          input_tokens=forward if spec.packed_inputs else 0)
+    levels = _level_limit(spec.workspace, min(tokens, forward), budget)
+    return Capacity(budget, min(forward, model_limit or forward) - 1, forward, levels)
 
 
 @torch.inference_mode()
-def profile_batch(bb, spec, tokens, workspace_limit=None):
+def profile_batch(bb, spec, tokens, workspace_limit=None, *, index_bytes=0):
     """Grow scratch on one pass, then measure external allocations on a fresh batch."""
     from .workspace import LayerWorkspace
 
@@ -165,8 +242,9 @@ def profile_batch(bb, spec, tokens, workspace_limit=None):
     # Use a packed mix of short sequences to exercise the token budget
     # without an artificial quadratic attention pass over a single prompt.
     jobs = max(1, min(spec.max_levels or tokens, tokens // 2, (tokens + 1023) // 1024))
-    ws = LayerWorkspace(dev, 0, layout=spec.workspace, profiling=True,
-                        packed_inputs=spec.packed_inputs)
+    inputs = tokens if spec.packed_inputs else 0
+    ws = LayerWorkspace(dev, inputs * PACKED_INPUT_BYTES + index_bytes, layout=spec.workspace,
+                        profiling=True, packed_inputs=spec.packed_inputs, input_tokens=inputs, index_bytes=index_bytes)
     if workspace_limit is not None:
         while jobs > 1 and ws.token_limit(workspace_limit, jobs) < tokens:
             jobs //= 2
@@ -190,7 +268,10 @@ def profile_batch(bb, spec, tokens, workspace_limit=None):
         if ws.overflows or ws.bypasses:
             raise WorkspaceCapacityError("profiling bypassed the measured layer workspace")
         peak = max(0, torch.cuda.max_memory_allocated(dev) - baseline)
-        return peak, dict(workspace_peak_bytes=ws.peak, workspace_growths=ws.growths,
-                          operator_peak_bytes=ws.operator_peaks, operator_allocations=ws.operator_allocations)
+        # The final plan recomputes the index region for its actual page
+        # count. Keep the measured input and operator bytes, not the old map.
+        operators = {name: max(0, size - index_bytes) for name, size in ws.operator_peaks.items()}
+        return peak, dict(workspace_peak_bytes=max(0, ws.peak - index_bytes), workspace_growths=ws.growths,
+                          operator_peak_bytes=operators, operator_allocations=ws.operator_allocations)
     finally:
         bb.layer_workspace = previous

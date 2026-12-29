@@ -57,6 +57,9 @@ class BlockPool:
             self.rows = PAGE
             if manager.page_groups:
                 self.store = KVArena.from_manager(spec, manager)
+                self.context_widths = spec.context_widths(spec.attention)
+                # Dense attention addresses one K or V plane with int32 element offsets.
+                self.max_context_rows = (2**31 - 1) // (max(self.context_widths.values()) // 2)
         else:
             self.block_bytes, self.rows = spec.block_layout()
         self.layers = {s.layer: j for j, s in enumerate(spec.recurrent)}
@@ -106,8 +109,10 @@ class BlockPool:
 
     def make_workspace(self, spec):
         from .workspace import LayerWorkspace
+        budget = self.manager.budget
         return LayerWorkspace(self.device, self.workspace_blocks * self.block_bytes,
                               self, spec.workspace, packed_inputs=spec.packed_inputs,
+                              input_tokens=budget.input_tokens, index_bytes=budget.index_bytes,
                               accumulator_layers=spec.recurrent if self.accumulator_bytes else ())
 
     def required(self, pos):
@@ -484,7 +489,8 @@ class BlockIO:
                 ranges = ranges.copy()
                 active = ranges[1] > ranges[0]
                 ranges[:2, active] += shifts[ranges[0, active] // plan.page_size]
-        self.tree_ranges = self._tensor(ranges, workspace)
+        self.tree_ranges = (workspace.index_tensor(ranges, tail=True) if workspace is not None
+                            else torch.as_tensor(ranges, device=self.pool.device))
         writes = []
         for nid, (pos, spans, resume) in chains.items():
             source = resume[0].states[resume[1]] if resume else None
@@ -562,7 +568,7 @@ class BlockIO:
         self.first_row = runs[0][1]
         self.source_runs = (None if all(src == self.first_row + out for out, src, _, _ in runs)
                             else descriptors)
-        self.slot_mapping = (workspace.index_buffer(size, torch.int64) if workspace is not None
+        self.slot_mapping = (workspace.slot_mapping(size) if workspace is not None
                              else torch.empty(size, dtype=torch.int64, device=self.pool.device))
         if self.slot_mapping.is_cuda:
             from ...kernels.kv_write import make_slots

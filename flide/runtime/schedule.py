@@ -101,18 +101,18 @@ def split_plan(i: int, plan: Plan, budget: int, session: dict | None = None) -> 
 def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = None,
              slots: int | None = None, *, workspace=None, requests=(), indexed=True) -> list[MicroBatch]:
     planner = PackedPlanner(workspace, requests) if workspace is not None else None
+    grouped = planner is not None and getattr(workspace.pool, "store", None) is not None
     pieces = []
     for i, p in enumerate(plans):
         if p is not None:
             session = (sessions or {}).get(i)
             cap = budget
             layout = requests[i].packed if requests else None
+            if grouped and p.prefix and layout is None:
+                start = (session or {}).get("start", 0)
+                layout = planner.layout(p.tokens - start, 1, PackedMaps(rows=len(p.prefix)))
             mandatory = layout
-            if layout and not session:
-                cap = min(cap, layout.limit)
-                if len(p.prefix) >= cap and len(p.prefix) + cap > layout.limit:
-                    cap = layout.limit
-            if planner and indexed and session:
+            if planner and indexed and not grouped and session:
                 start, marks = session["start"], session["marks"]
                 live = len(p.prefix) - start
                 dense = bool(start and not isinstance(session["resume"].states[start], PrefixCheckpoint))
@@ -133,9 +133,11 @@ def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = 
                     # Drop optional forks first, then the terminal save. Reads stay pinned.
                     marks = marks[1:]
                     session = dict(session, marks=marks)
-                cap = min(budget, limit)
-                if live >= cap and live + cap > limit:
-                    cap = limit
+            if layout:
+                live = len(p.prefix) - (session or {}).get("start", 0)
+                cap = min(budget, layout.limit)
+                if live >= cap and live + cap > layout.limit:
+                    cap = layout.limit
             split = split_plan(i, p, cap, session)
             if p.prefix and planner:
                 for piece in split:
@@ -167,7 +169,10 @@ def group(pieces: list[Piece], budget: int, slots: int | None = None, *, planner
         if not layout and (planner or slots is not None):
             n = levels(piece.job)
         if planner and layout is None:
-            maps = PackedMaps.job(piece.job, planner.workspace.pool.rows) if indexed else PackedMaps()
+            if getattr(planner.workspace.pool, "store", None) is not None:
+                maps = PackedMaps(rows=len(piece.job.prefix))
+            else:
+                maps = PackedMaps.job(piece.job, planner.workspace.pool.rows) if indexed else PackedMaps()
             layout = planner.layout(t, n, maps)
         if layout and t > layout.limit:
             raise WorkspaceCapacityError(f"layer workspace token limit {max(layout.limit, 0)}, "

@@ -14,7 +14,7 @@ from ...formats.base import FINAL
 from ...kernels import attention, gpu
 from ...kernels import pointwise as pw
 from ...kernels.fp8 import mm, swiglu_mm
-from ..pack import PACKED_INPUT_BYTES, PackedBatch
+from ..pack import PACKED_INPUT_BYTES, PackedBatch, context_kv
 from ...runtime.memory.workspace import with_workspace
 from ..base import Backbone, norm_eps, stamp_eps
 from ..load import blank, build, load_into, read_whole, share_into
@@ -66,16 +66,16 @@ def _project(x, weight, bias):
 class _Context:
     """The packed prefix stream plus the cached K/V rows before each resume point."""
 
-    def __init__(self, batch):
+    def __init__(self, batch, buffer=None):
         self.batch = batch
         self.meta = batch.ctx["meta"]
+        self.buffer = buffer
 
     def keys(self, layer, k, v):
         batch = self.batch
         ctx = batch.ctx
         prefix = batch.n_prefix_tokens
-        keys = k.new_empty((ctx["len"], *k.shape[1:]))
-        values = v.new_empty((ctx["len"], *v.shape[1:]))
+        keys, values = context_kv(self.buffer, ctx["len"], k, v)
         keys.index_copy_(0, ctx["index"], k[:prefix])
         values.index_copy_(0, ctx["index"], v[:prefix])
         for job, entry, start in batch.resumes:
@@ -95,16 +95,17 @@ class _Context:
         return keys, values
 
 
-def _arena_context(batch):
+def _arena_context(batch, workspace=None):
     """Reuse the session graph's fused gather and save in packed forwards with arena-backed entries."""
+    buffer = workspace.grouped_kv(batch.ctx["len"]).get("full") if workspace is not None else None
     resumes = [(job, start, entry.kv) for job, entry, start in batch.resumes]
     saves = [(job, max(marks), batch.saved.get(job, {}).get("kv")) for job, marks in batch.marks.items()]
     records = resumes + saves
     if not records or any(not isinstance(rows, ArenaRows) for _, _, rows in records):
-        return _Context(batch)
+        return _Context(batch, buffer)
     store = records[0][2].arena
     if any(rows.arena is not store for _, _, rows in records):
-        return _Context(batch)
+        return _Context(batch, buffer)
 
     ctx = batch.ctx
     indices = np.full((2, ctx["len"]), -1, dtype=np.int32)
@@ -117,7 +118,7 @@ def _arena_context(batch):
     source, destination = torch.from_numpy(indices).to(store.device, non_blocking=True)
     new = torch.arange(batch.n_prefix_tokens, dtype=torch.int32, device=store.device)
     source.index_copy_(0, ctx["index"], new)
-    return ArenaContext(store, source, destination)
+    return ArenaContext(store, source, destination, buffer)
 
 
 class Qwen2(Backbone):
@@ -356,8 +357,8 @@ class Qwen2(Backbone):
         heads = widths[1] // self.head_dim if widths else self.config.num_key_value_heads
         row = (heads, self.head_dim)
         width = sum(widths) if widths else (getattr(self.config, "num_attention_heads", heads) + 2 * heads) * self.head_dim
-        return MemorySpec(self.dtype, tuple(AttentionSpec(i, row) for i in range(self.num_layers)),
-                          workspace=((PACKED_INPUT_BYTES + width * self.dtype.itemsize, 0, 0),), packed_inputs=True)
+        return MemorySpec.grouped(self.dtype, (AttentionSpec(i, row) for i in range(self.num_layers)),
+                                  PACKED_INPUT_BYTES + width * self.dtype.itemsize)
 
     def kv_arena(self, nbytes: int):
         return KVArena.from_spec(self.memory_spec(), nbytes, self.device)
@@ -379,9 +380,10 @@ class Qwen2(Backbone):
             raise ValueError(f"{self.config.model_type}: expected a text-only batch with standard positions")
         hidden = batch.embeds if batch.embeds is not None else self.lm.embed_tokens(batch.input_ids)
         meta = (batch.job.int(), batch.branch.int(), batch.positions.int())
-        ctx = _arena_context(batch) if batch.ctx is not None else None
+        workspace = getattr(self, "layer_workspace", None)
+        ctx = _arena_context(batch, workspace) if batch.ctx is not None else None
         return self.decode(hidden, batch.positions, meta, batch.key_ranges.T, batch.attn_runs, batch.reads, ctx,
-                           workspace=getattr(self, "layer_workspace", None))
+                           workspace=workspace)
 
     def decode(self, hidden, positions, meta, ranges, groups, reads, ctx=None, *, workspace=None):
         ints = [layer for layer in reads if layer is not FINAL]

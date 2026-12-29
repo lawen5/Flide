@@ -72,6 +72,23 @@ class MemorySpec:
         """Native per-group row indices for a KV-only session store."""
         return bool(self.attention) and not self.recurrent and self.io_type is None
 
+    @classmethod
+    def grouped(cls, dtype, attention, token_bytes):
+        """Packed attention stages a contiguous prefix alongside its live projections."""
+        attention = tuple(attention)
+        widths = cls.context_widths(attention)
+        return cls(dtype, attention, workspace=((token_bytes, 0, sum(widths.values()) * dtype.itemsize),),
+                   packed_inputs=True)
+
+    @staticmethod
+    def context_widths(attention):
+        # A shared Gemma layer can still read the last full KV while a
+        # sliding layer is running. Each kind needs its own reusable buffer.
+        widths = {}
+        for layer in attention:
+            widths[layer.group] = max(widths.get(layer.group, 0), layer.elements)
+        return widths
+
     @property
     def row_bytes(self):
         return sum(s.elements for s in self.attention) * self.dtype.itemsize

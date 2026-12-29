@@ -50,12 +50,25 @@ class MemoryBudget:
     page_groups: tuple[tuple[str, PoolSpec], ...] = ()
     # Fixed workspace tail, independent of the ID-addressable pools.
     accumulator_bytes: int = 0
+    # Packed tokens covered by the transient allocation probe on every rank.
+    profiled_tokens: int | None = None
+    # Fixed subregions of workspace_blocks. Neither is an extra allocation.
+    input_tokens: int = 0
+    index_bytes: int = 0
 
     def __post_init__(self):
         if type(self.total_bytes) is not int or self.total_bytes < 0:
             raise ValueError("total_bytes must be a nonnegative integer")
         if type(self.accumulator_bytes) is not int or self.accumulator_bytes < 0:
             raise ValueError("accumulator_bytes must be a nonnegative integer")
+        _count(self.input_tokens)
+        if type(self.index_bytes) is not int or self.index_bytes < 0 or self.index_bytes % 8:
+            raise ValueError("index_bytes must be a nonnegative multiple of eight")
+        if self.input_tokens or self.index_bytes:
+            from ...backbones.pack import PACKED_INPUT_BYTES
+            workspace = self.workspace_blocks
+            if self.input_tokens * PACKED_INPUT_BYTES + self.index_bytes > workspace.capacity * workspace.unit_bytes:
+                raise ValueError("packed inputs and indices exceed the workspace")
         if len(dict(self.page_groups)) != len(self.page_groups):
             raise ValueError("duplicate KV page group")
         if self.planned_bytes > self.total_bytes:

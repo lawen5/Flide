@@ -71,14 +71,20 @@ class PackedMaps:
         return _table_bytes(self.words, self.writes, self.runs) if self.needed else 0
 
     def limit(self, ws, levels):
-        if self.needed and max(self.rows, self.words, self.writes) > 2**31 - 1:
+        if self.rows > 2**31 - 1 or (self.needed and max(self.words, self.writes) > 2**31 - 1):
             return 0
-        available = ws.storage.nbytes - self.nbytes
+        available = ws.storage.nbytes
+        if self.rows and getattr(ws.pool, "store", None) is not None:
+            # Packed KV-only attention materializes one prefix per job,
+            # even when every job is reading the same physical pages.
+            if self.rows > ws.pool.max_context_rows:
+                return 0
+            return ws.token_limit(available, levels, self.rows)
         if self.external:
             # External snapshots follow the live stream. Cached pool pages
             # remain directly addressable and need no per-layer staging.
-            return ws.token_limit(available, levels, self.external, include_stream=True)
-        return ws.token_limit(available, levels)
+            return ws.token_limit(available, levels, self.external, include_stream=True, index_bytes=self.nbytes)
+        return ws.token_limit(available, levels, index_bytes=self.nbytes)
 
 
 def chunk_map_bytes(length, page, chunk):

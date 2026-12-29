@@ -1334,7 +1334,8 @@ def test_shared_prefix_admission_uses_workspace_bytes(shortfall, expected, monke
     layout = ((64, 32, 8),)
     table_bytes = 4 * (1 + len(prefix) // pool.rows)
     capacity = layer_bytes(layout, 96, 0) + table_bytes * 3
-    ws = LayerWorkspace(pool.device, capacity - shortfall, pool, layout, packed_inputs=True)
+    ws = LayerWorkspace(pool.device, capacity - shortfall, pool, layout, packed_inputs=True,
+                        input_tokens=96, index_bytes=table_bytes * 3 - shortfall)
     launches = []
 
     class Backbone:
@@ -1383,9 +1384,11 @@ def test_shared_prefix_admission_uses_workspace_bytes(shortfall, expected, monke
     # Even with room for every query token, a missing page-table byte
     # must reject the single request before the next forward.
     single = layer_bytes(layout, 32, 0) + table_bytes
-    ws.storage = ws.storage[:single]
+    eng.backbone.layer_workspace = LayerWorkspace(pool.device, single, pool, layout, packed_inputs=True,
+                                                  input_tokens=32, index_bytes=table_bytes)
     assert eng.admit_round(plans) == 1
-    ws.storage = ws.storage[:-1]
+    eng.backbone.layer_workspace = LayerWorkspace(pool.device, single, pool, layout, packed_inputs=True,
+                                                  input_tokens=32, index_bytes=table_bytes - 1)
     with pytest.raises(WorkspaceCapacityError, match="workspace limit"):
         eng.admit_round(plans)
     with pytest.raises(WorkspaceCapacityError, match="workspace limit"):
@@ -1401,7 +1404,8 @@ def test_optional_checkpoint_dropped_before_workspace_overflow():
 
     pool, _, _ = make_unified_pool()
     layout = ((64, 32, 8),)
-    ws = LayerWorkspace(pool.device, layer_bytes(layout, 65, 1), pool, layout, packed_inputs=True)
+    ws = LayerWorkspace(pool.device, layer_bytes(layout, 65, 1), pool, layout, packed_inputs=True,
+                        input_tokens=65, index_bytes=0)
     plan = Plan([1] * 64, [[2]], (Read(None),))
     session = {0: dict(start=0, marks=(64,), resume=None)}
     batch, = schedule([plan], 128, session, workspace=ws)
@@ -1417,7 +1421,7 @@ def test_tree_write_budget_respects_shared_pages(monkeypatch, fail_parent):
 
     pool, _, mgr = make_unified_pool(blocks=32)
     assert pool.rows == 16
-    ws = LayerWorkspace(pool.device, 65536, pool, ((64, 0, 0),))
+    ws = LayerWorkspace(pool.device, 65536, pool, ((64, 0, 0),), index_bytes=4096)
     nodes = [SimpleNamespace(node_id=i, parent_id=parent, cached_start=0,
                              pos_start=pos, stream_lo=lo, stream_hi=hi)
              for i, (parent, pos, lo, hi) in enumerate([
@@ -1459,7 +1463,8 @@ def test_mixed_context_and_tree_tables_share_workspace():
             mark = io.marks[0, 64][0]
         hit = Entry(prefix, {64: mark}, {})
         cache.insert(hit)
-    ws = LayerWorkspace(pool.device, 65536, pool, ((64, 32, 8),), packed_inputs=True)
+    ws = LayerWorkspace(pool.device, 65536, pool, ((64, 32, 8),), packed_inputs=True,
+                        input_tokens=96, index_bytes=4096)
 
     def in_workspace(tensor):
         assert tensor.untyped_storage().data_ptr() == ws.storage.data_ptr()
@@ -1487,7 +1492,8 @@ def test_mixed_context_and_tree_tables_share_workspace():
     from flide.runtime.memory.workspace import layer_bytes
     from flide.runtime.schedule import levels
     size = layer_bytes(ws.layout, batch.n_tokens, sum(map(levels, jobs)), 67) + maps.nbytes
-    tight = LayerWorkspace(pool.device, size, pool, ws.layout, packed_inputs=True)
+    tight = LayerWorkspace(pool.device, size, pool, ws.layout, packed_inputs=True,
+                           input_tokens=batch.n_tokens, index_bytes=maps.nbytes)
     with tight.batch(batch, index_bytes=maps.nbytes):
         assert tight.misses == 0
 

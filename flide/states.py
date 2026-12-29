@@ -34,6 +34,16 @@ class ArenaRows:
         idx = self.dev[a.kind[layer]]
         return a.K[layer].index_select(0, idx), a.V[layer].index_select(0, idx)
 
+    def read_into(self, layer: int, keys, values, end: int) -> None:
+        """Gather the saved window directly into the end of a job's prefix."""
+        import torch
+
+        a = self.arena
+        idx = self.dev[a.kind[layer]]
+        start = end - idx.numel()
+        torch.index_select(a.K[layer], 0, idx, out=keys[start:end])
+        torch.index_select(a.V[layer], 0, idx, out=values[start:end])
+
     def write(self, layer: int, K, V) -> None:
         a = self.arena
         idx = self.dev[a.kind[layer]]

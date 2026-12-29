@@ -20,8 +20,8 @@ def worker_memory(bb, command, *args):
         return bb.memory_spec(*args)
     if command == "profile":
         from .capacity import profile_batch
-        spec, tokens, limit = args
-        peak, stats = profile_batch(bb, spec, tokens, limit)
+        spec, tokens, limit, index_bytes = args
+        peak, stats = profile_batch(bb, spec, tokens, limit, index_bytes=index_bytes)
         torch.cuda.empty_cache()
         free, total = torch.cuda.mem_get_info(bb.device)
         return free, total, peak, stats["workspace_peak_bytes"]
@@ -111,6 +111,7 @@ class ShardBatch:
     def run(self, bb, pad_to):
         ws = bb.layer_workspace
         tokens = sum(job.tokens for job in self.jobs)
-        with ws.borrow(tokens, self.levels):
+        context = sum(len(job.prefix) for job in self.jobs) if ws.pool.store is not None else 0
+        with ws.borrow(tokens, self.levels, context):
             batch = self.unpack(ws, ws.input_buffer(tokens * PACKED_INPUT_BYTES))
             return bb.forward(batch, pad_to=pad_to)

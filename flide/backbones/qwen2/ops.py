@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from ..base import norm_eps
+from ..pack import context_kv
 
 
 @triton.jit
@@ -71,7 +72,7 @@ def _cached_kv(K, V, ARENA_K, ARENA_V, CK, CV, SRC, DST, C, WIDTH, sk, sv,
     cached_v = tl.load(ARENA_V + entry, mask=old, other=0)
     key = tl.where(new, stream_k, cached_k)
     value = tl.where(new, stream_v, cached_v)
-    context = row[:, None] * WIDTH + col[None, :]
+    context = row[:, None].to(tl.int64) * WIDTH + col[None, :]
     tl.store(CK + context, key, mask=valid)
     tl.store(CV + context, value, mask=valid)
     save = dst[:, None].to(tl.int64) * WIDTH + col[None, :]
@@ -80,7 +81,7 @@ def _cached_kv(K, V, ARENA_K, ARENA_V, CK, CV, SRC, DST, C, WIDTH, sk, sv,
     tl.store(ARENA_V + save, value, mask=write)
 
 
-def cached_kv(k, v, arena_k, arena_v, source, destination):
+def cached_kv(k, v, arena_k, arena_v, source, destination, buffer=None):
     """Assemble the context and write save points in one kernel per layer.
 
     Source rows start at zero for the stream and at -2 for the arena. -1 marks padding. Destination rows are arena
@@ -88,8 +89,7 @@ def cached_kv(k, v, arena_k, arena_v, source, destination):
     """
     count = source.numel()
     width = k.shape[1] * k.shape[2]
-    keys = k.new_empty((count, *k.shape[1:]))
-    values = v.new_empty((count, *v.shape[1:]))
+    keys, values = context_kv(buffer, count, k, v)
     _cached_kv[(triton.cdiv(count, 4), triton.cdiv(width, 128))](
         k, v, arena_k, arena_v, keys, values, source, destination, count, width, k.stride(0), v.stride(0), 4, 128,
     )
@@ -99,11 +99,12 @@ def cached_kv(k, v, arena_k, arena_v, source, destination):
 class ArenaContext:
     """KV rows for the first attention source, assembled from the stream and Flide's session arena."""
 
-    def __init__(self, store, source, destination):
+    def __init__(self, store, source, destination, buffer=None):
         self.store, self.source, self.destination = store, source, destination
+        self.buffer = buffer
         self.meta = (source, source, source)   # exact ranges do not read context token metadata
 
     def keys(self, layer, k, v):
-        return cached_kv(k, v, self.store.K[layer], self.store.V[layer], self.source, self.destination)
+        return cached_kv(k, v, self.store.K[layer], self.store.V[layer], self.source, self.destination, self.buffer)
 
 # SPDX-License-Identifier: Apache-2.0

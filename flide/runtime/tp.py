@@ -87,10 +87,10 @@ class TPBackbone(_Mirror):
         if any(other != spec for other in layouts):
             raise ValueError("tensor parallel shards require matching cache and workspace layouts")
 
-    def profile_shards(self, spec, tokens, limit):
+    def profile_shards(self, spec, tokens, limit, *, index_bytes=0):
         from .memory.capacity import profile_batch
-        return self._memory("profile", spec, tokens, limit,
-                            local=lambda: profile_batch(self._local, spec, tokens, limit))
+        return self._memory("profile", spec, tokens, limit, index_bytes,
+                            local=lambda: profile_batch(self._local, spec, tokens, limit, index_bytes=index_bytes))
 
     def install_shards(self, spec, budget, install):
         previous = getattr(self._local, "layer_workspace", None)
