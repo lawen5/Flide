@@ -38,8 +38,11 @@ from ..pack import PackedBatch
 from ..base import Backbone, norm_eps, stamp_eps
 from ...kernels import attention as attn_kernel, fp8, fp8_block, gdn, int8, int8 as i8
 from ...kernels.fp8 import mm
-from .ops import add_rms, ffn, ffn_add_rms, final_norm, gated_rms, last_qkv, lerp, merge, qk_norm_rope, rms, rows_ranges
-from .ops import gate as gate_out
+from .ops import add_rms, ffn, ffn_add_rms, final_norm, gated_rms, attention_qkv, lerp, merge, rms, rows_ranges
+from .ops import gate as gate_out, project
+from ...runtime.memory.workspace import reuse_workspace, with_workspace
+from .gdn_io import dense_resume
+from .memory_spec import memory_spec as describe_memory
 from ..parallel import split
 from ..load import blank, build, holds_vision, load_into, part, read_whole
 from .. import quant
@@ -168,6 +171,13 @@ def _read_tp(arch, cfg, model_dir: str, device: str, dtype: str, tp: tuple[int, 
     return model.eval(), store, cuts
 
 
+def _gdn_chunks(cu, device):
+    """Pairs of (slot, chunk within slot), skipping zero-length slots."""
+    per = (np.diff(cu) + 63) // 64
+    chunks = np.arange(per.sum()) - np.repeat(np.cumsum(per) - per, per)
+    return torch.from_numpy(np.stack([np.repeat(np.arange(len(per)), per), chunks], 1)).to(device)
+
+
 class _Headless(torch.nn.Module):
     """A Qwen3_5Model or Qwen3_5TextModel where the backbone expects a model with an output head; it has none."""
 
@@ -224,14 +234,21 @@ class Qwen35(Backbone):
             i = b + 1
         return out + [(j, False, False) for j in range(i, top)]
 
-    def next_input(self, h, d, nxt: int | None, start=None):
+    def _reuse_residual(self, embeds):
+        # A midloop pass retains its starting h. Supplied embeddings may
+        # belong to a caller or a graph. Intermediate layer reads gather
+        # their own copies before the next update.
+        return (embeds is None and self.midloop is None and self.tp is None
+                and not torch.is_grad_enabled())
+
+    def next_input(self, h, d, nxt: int | None, start=None, *, inplace=False):
         """The stream after a layer's feed-forward output d and layer `nxt`'s normed input (None after the last one);
         `start`: the stream that entered the midloop pass ending here, which the pass's output steps from."""
         if start is None:
             if nxt is None:
                 return h + d, None
             n1 = self.layers[nxt].input_layernorm
-            return add_rms(h, d, n1.weight, norm_eps(n1), self.xdtype)
+            return add_rms(h, d, n1.weight, norm_eps(n1), self.xdtype, inplace=inplace)
         h = lerp(start, h + d, 1.0 / self.midloop[0])
         if nxt is None:
             return h, None
@@ -422,7 +439,7 @@ class Qwen35(Backbone):
         self.layers = self.lm.layers[: self.config.num_hidden_layers]
         self.num_layers = len(self.layers)
         self.layer_types = list(self.config.layer_types)
-        self.chunked_prefill = tp is None   # saved states are this process's alone under tensor parallel
+        self.chunked_prefill = True   # TP workers rebuild local views from the shared block IDs
         p0 = next(causal_lm.parameters())
         self.device, self.dtype = p0.device, p0.dtype
         self.float32_vision = bool(float32_vision) and self.vlm is not None
@@ -1104,20 +1121,60 @@ class Qwen35(Backbone):
         torch.cuda.empty_cache()
         return n
 
+    runtime_workspace = True
+    unified_prefix = True
+    nvfp4_types = ("qwen3_5_moe", "qwen3_5_moe_text")
+
+    def memory_spec(self, mark_dtype="fp32"):
+        return describe_memory(self, mark_dtype)
+
+    def eager_threshold(self, model_type):
+        """Packed crossover on H200 for large dense decoders (bench/path_cross.py)."""
+        if model_type not in ("qwen3_5", "qwen3_5_text"):
+            return None
+        params = sum(p.numel() for p in self.layers.parameters())
+        return 3072 if params >= 20e9 else 4096 if params >= 6e9 else None
+
+    @classmethod
+    def prefix_hit_graphs(cls, config):
+        if not config.model_type.startswith(cls.MOE_TYPE):
+            from .prefix_hit_graphs import PrefixHitGraphs
+            return PrefixHitGraphs()
+        return None
+
     @torch.inference_mode()
+    @with_workspace
     def forward(self, b: PackedBatch, pad_to: int | None = None) -> dict:
         """{layer key: hidden states [rows, hidden]} at the batch's read indices."""
         top = self._stop_layer(b)
         h, cos, sin = self._inputs(b)
         cos, sin = cos[0], sin[0]
-        out = {0: h[b.reads[0]]} if 0 in b.reads else {}
         if top == 0:
-            return out
+            return {0: h[b.reads[0]]} if 0 in b.reads else {}
         mask = None
+        if (state_io := b.cache.get("state_io")) is not None and not b.cache.get("hit_graph"):
+            state_io.bind(self._gdn_layout(b), b.saved)
+            ws = getattr(self, "layer_workspace", None)
+            state_io.packed(b, ws if ws is not None and ws.pool is not None else None)
+
+        def mix(layer, w, x, i, rows):
+            nonlocal mask
+            if self.layer_types[i] == "linear_attention":
+                return self._gated_delta(layer.linear_attn, w, x, self._gdn_layout(b), b.resumes, b.saved, i)
+            if mask is None:
+                mask = self._attn_meta(b)
+            return self._attention_fused(layer.self_attn, w, x, cos, sin, mask, b, i, rows=rows)
+
+        return self._forward_layers(h, top, b.reads, b.embeds, mix)
+
+    def _forward_layers(self, h, top, reads, embeds, mix, *, tree=False):
+        """Run the shared residual and FFN stream with packed or tree token mixing."""
+        out = {0: h[reads[0]]} if 0 in reads else {}
         order = self.layer_order(top)
         # the last layer only at the final reads, when nothing else reads after it
-        last = (top - 1 if top == self.num_layers and set(b.reads) <= {FINAL, 0}
+        last = (top - 1 if top == self.num_layers and set(reads) <= {FINAL, 0}
                 and self.layer_types[top - 1] != "linear_attention" and not order[-1][2] else -1)
+        inplace = self._reuse_residual(embeds)
         h = self.stream(h)
         n0 = self.layers[0].input_layernorm
         x = rms(h, n0.weight, norm_eps(n0), self.xdtype)
@@ -1127,28 +1184,24 @@ class Qwen35(Backbone):
             if first:
                 start = h
             w = self._w[i]
-            if self.layer_types[i] == "linear_attention":
-                d = self._gated_delta(layer.linear_attn, w, x, b, i)
-            else:
-                if mask is None:
-                    mask = self._attn_meta(b)
-                if i == last:
-                    rows = b.reads[FINAL]
-                    d = self._attention_fused(layer.self_attn, w, x, cos, sin, mask, b, i, rows=rows)
-                    n2 = layer.post_attention_layernorm
-                    h, x = add_rms(h.index_select(0, rows), d, n2.weight, norm_eps(n2), self.xdtype)
-                    h = h + ffn(w, x)
-                    out[FINAL] = final_norm(self.lm.norm, h)
-                    return out
-                d = self._attention_fused(layer.self_attn, w, x, cos, sin, mask, b, i)
+            rows = reads[FINAL] if i == last else None
+            d = mix(layer, w, x, i, rows)
+            if rows is not None:
+                h = h.index_select(0, rows)
             n2 = layer.post_attention_layernorm
-            h, x = add_rms(h, d, n2.weight, norm_eps(n2), self.xdtype)
-            h, x = self.ffn_next(w, x, h, order[p + 1][0] if p + 1 < len(order) else None,
-                                 start if end else None)
-            if i + 1 in b.reads:
-                out[i + 1] = h[b.reads[i + 1]]
-        if FINAL in b.reads:
-            out[FINAL] = final_norm(self.lm.norm, h[b.reads[FINAL]])
+            h, x = add_rms(h, d, n2.weight, norm_eps(n2), self.xdtype, inplace=inplace)
+            if rows is not None:
+                out[FINAL] = final_norm(self.lm.norm, h + self._eager_ffn(w, x))
+                return out
+            nxt = order[p + 1][0] if p + 1 < len(order) else None
+            if "experts" in w and not tree:
+                h, x = self.ffn_next(w, x, h, nxt, start if end else None)
+            else:
+                h, x = self.next_input(h, self._eager_ffn(w, x), nxt, start if end else None, inplace=inplace)
+            if i + 1 in reads:
+                out[i + 1] = h[reads[i + 1]]
+        if FINAL in reads:
+            out[FINAL] = final_norm(self.lm.norm, h[reads[FINAL]])
         return out
 
     @staticmethod
@@ -1163,32 +1216,47 @@ class Qwen35(Backbone):
         if got is not None:
             return got
         T, Tp, jobs = b.n_tokens, b.n_prefix_tokens, b.jobs
-        resumed = {j: r for r, (j, _, _) in enumerate(b.resumes)}
-        R = len(resumed)
+        if (io := b.cache.get("state_io")) is not None:
+            resumed, cold = io.resume_ids(b.resumes)
+        else:
+            resumed = {j: r for r, (j, _, _) in enumerate(b.resumes)}
+            cold = len(resumed)
         size = np.array([len(job.prefix) for job in jobs], np.int64)
-        base = np.concatenate([[0], np.cumsum(size)])   # where each job's prefix positions begin in `codes`
-        codes = np.full(int(base[-1]), -1, np.int64)   # every prefix position: stream row, T + saved row, or -1
+        # Only four convolution predecessors survive across a resume.
+        # Keep absolute positions for the gathers, compact the backing array.
+        omitted = np.array([max(0, job.start - 4) for job in jobs], np.int64)
+        offsets = np.concatenate([[0], np.cumsum(size - omitted)])
+        base = offsets[:-1] - omitted
+        codes = np.full(int(offsets[-1]), -1, np.int64)
         for j, r in resumed.items():
             s = jobs[j].start
             for d in range(1, min(4, s) + 1):
                 codes[base[j] + s - d] = T + 4 * r + 4 - d
         cu, last, h0, first, ends = [0], {}, [], [], []
+        levels = []
         seg_job, seg_at = [], []   # per prefix slot: its job, the position of its first token
         at = [job.start for job in jobs]
         row = 0
         for k, lv in enumerate(b.levels):
             lo, cl = lv["lo"], lv["cu_list"]
+            begin = row
             for s, j in enumerate(lv["jobs_list"]):
+                # pack keeps one empty prefix segment for an exact hit. Its
+                # branches can read the resume row without staging it in ht.
+                if cl[s + 1] == cl[s]:
+                    continue
                 seg_job.append(j)
                 seg_at.append(at[j])
                 at[j] += cl[s + 1] - cl[s]
                 cu.append(lo + cl[s + 1])
                 if k == 0:
-                    first.append(resumed.get(j, R))
+                    first.append(resumed.get(j, cold))
                 else:
                     h0.append(last[j])
                 last[j] = row
                 row += 1
+            if row > begin:
+                levels.append(row - begin)
             ends += [(j, e, last[j]) for _, j, e in lv["ends"]]
         n = np.diff(np.array(cu, np.int64))
         rj = np.repeat(np.array(seg_job, np.int64), n)   # every prefix row's job
@@ -1208,7 +1276,14 @@ class Qwen35(Backbone):
             q = P + t - d
             src[d - 1, Tp:] = np.where(t >= d, row - d, np.where(q >= 0, codes[base[j] + np.clip(q, 0, P - 1)], -1))
         cu.extend((Tp + cs[1:]).tolist())
-        h0.extend(np.array([last[k] for k in range(len(jobs))])[owner].tolist())
+        direct = len(last) < len(jobs)
+        if direct:
+            # Only branch IDs change encoding. Later prefix levels still
+            # consume the ordinary, compacted indices of earlier levels.
+            parents = [resumed[j] if j not in last else -1 - last[j] for j in range(len(jobs))]
+        else:
+            parents = [last[j] for j in range(len(jobs))]
+        h0.extend(np.array(parents)[owner].tolist())
         window = None
         if ends:
             ej = np.array([j for j, _, _ in ends], np.int64)
@@ -1216,76 +1291,97 @@ class Qwen35(Backbone):
             window = np.where(q >= 0, codes[base[ej][:, None] + np.maximum(q, 0)], -1).reshape(-1)
         dev = b.cu_suffix.device
         cu = np.array(cu, np.int64)
-        per = (np.diff(cu) + 63) // 64   # 64-token chunks per slot: (slot, chunk in the slot) for each
-        chunks = np.arange(per.sum()) - np.repeat(np.cumsum(per) - per, per)
-        chunks = np.stack([np.repeat(np.arange(len(per)), per), chunks], 1)
 
         def ints(x):
             return torch.tensor(x, dtype=torch.int32).to(dev)
 
         got = b.cache["gdn"] = {
             "src": torch.from_numpy(src).to(dev), "cu": torch.from_numpy(cu).to(dev),
-            "chunks": torch.from_numpy(chunks).to(dev),
-            "levels": tuple(len(lv["jobs_list"]) for lv in b.levels), "h0": ints(h0),
-            "first": ints(first) if R else None, "saves": ends,
+            "chunks": _gdn_chunks(cu, dev), "cold": cold in first,
+            "direct_branches": direct, "levels": tuple(levels), "h0": ints(h0),
+            "first": ints(first) if resumed and first else None, "saves": ends,
             "window": torch.from_numpy(window).to(dev) if ends else None}
         return got
 
-    def _gdn_out(self, o, z, m):
-        """Gated DeltaNet's output norm: o [T, heads, dv] RMS-normed over dv, times silu of the gate z [T, heads * dv]."""
-        return gated_rms(o, z, m.norm.weight, norm_eps(m.norm))
+    @reuse_workspace
+    def _eager_ffn(self, w, x, scratch=torch):
+        return ffn(w, x, scratch)
 
-    def _gated_delta(self, m, w, x, b: PackedBatch, i: int):
-        """Gated DeltaNet of the whole stream in one pass (kernels/gdn.py): the prefixes level by level, resumed jobs
-        from their saved states and convolution windows, then the branches from their prefix's final states. States
-        at the save points go into `b.saved`, the convolution window in its three parts (queries, keys, values), each
-        [channels, 4] with the latest input last."""
+    def _gdn_out(self, o, z, m, scratch=torch):
+        """Gated DeltaNet's output norm: o [T, heads, dv] RMS-normed over dv, times silu of the gate z [T, heads * dv]."""
+        out = scratch.empty(*z.shape, device=o.device, dtype=o.dtype) if scratch is not torch else None
+        return gated_rms(o, z, m.norm.weight, norm_eps(m.norm), out)
+
+    @reuse_workspace
+    def _gated_delta(self, m, w, x, lay: dict, resume_items: list, saved_out: dict, i: int, *, tree=False, scratch=torch):
+        """Run packed or tree slots, using the tree recurrence for fully cached internal nodes."""
         from ...kernels.fla.modules.norm.l2norm import l2norm_fwd
         from ...kernels.fla.utils.hardware import custom_device_ctx
 
-        lay = self._gdn_layout(b)
         T = x.shape[0]
         kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
         cd = 2 * kd + vd
-        p = mm(x, w["in"])
+        p = project(x, w["in"], scratch)
         if profile := w.get("_memory_profile"):
             profile.peak("gdn_projection", p)
-        z = p[:, cd: cd + vd]
-        S0 = saved = None
-        if b.resumes:
-            R = len(b.resumes)
-            ref = b.resumes[0][1].states[b.resumes[0][2]]["S"][i]
-            S0 = torch.zeros((R + 1,) + tuple(ref.shape), device=x.device, dtype=torch.float32)
-            saved = p.new_empty(4 * R, cd)
-            for r, (_, entry, start) in enumerate(b.resumes):
-                st = entry.states[start]
-                S0[r].copy_(st["S"][i])
-                saved[4 * r: 4 * r + 4].copy_(torch.cat(st["conv"][i]).T)
-        fused = m.head_k_dim == 128   # the convolution L2-normalizes heads of one 128-channel block itself
+        z = p[:, cd : cd + vd]
+        io = lay.get("state_io")
+        if io is not None:
+            S0, saved_conv, checkpoint = io.layer(i, resume_items, p, cold=lay["cold"])
+        else:
+            S0, saved_conv = dense_resume(i, resume_items, p, cd, cold=lay["cold"])
+            checkpoint = None
+        fused = m.head_k_dim == 128
         with custom_device_ctx(x.device.index):
-            a, beta = gdn.gates(p, nv)
-            q, k, v = gdn.conv(p, w["conv"], lay["src"], kd, vd, saved=saved, l2norm_heads=128 if fused else 0)
+            a, beta = gdn.gates(p, nv, scratch)
+            q, k, v = gdn.conv(p, w["conv"], lay["src"], kd, vd, saved=saved_conv, l2norm_heads=128 if fused else 0,
+                               table=io.table(i) if io is not None and io.indexed else None, scratch=scratch)
             q, k = q.view(1, T, m.num_k_heads, m.head_k_dim), k.view(1, T, m.num_k_heads, m.head_k_dim)
             if not fused:
                 q, k = l2norm_fwd(q)[0], l2norm_fwd(k)[0]
-            o, ht = gdn.flat(q, k, v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias, lay["cu"],
-                             lay["chunks"], lay["levels"], lay["h0"], resume=S0, resume_idx=lay["first"])
-        if profile:
+            if lay.get("use_gdn_tree_fallback"):
+                g_decay = -torch.exp(m.A_log.float()) * F.softplus(a[0].float() + m.dt_bias.float())
+                if io is not None:
+                    res_map = {nid: S0[io.physical(i, entry.states[st]) if io.indexed else r]
+                               for r, (nid, entry, st) in enumerate(resume_items)}
+                else:
+                    res_map = {nid: entry.states[st]["S"][i] for nid, entry, st in resume_items}
+                o, ht, _ = gdn_tree_forward(
+                    q[0], k[0], v.view(T, nv, m.head_v_dim), g_decay, beta[0],
+                    lay["plan"], scale=m.head_k_dim ** -0.5, resume_states=res_map,
+                )
+            else:
+                o, ht = gdn.flat(
+                    q, k, v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias,
+                    lay["cu"], lay["chunks"], lay["levels"], lay["h0"],
+                    resume=S0, resume_idx=lay["first"],
+                    checkpoint=checkpoint, indexed=io is not None and io.indexed,
+                    scratch=scratch, table=io.state_table(i) if io is not None else None,
+                    direct_branches=lay.get("direct_branches", False),
+                )
+        if profile and ht is not None:
             profile.peak("gdn_states", ht)
-        if lay["saves"]:
+        if io is not None:
+            io.save_windows(i, p, lay, saved_conv, ht if lay.get("use_gdn_tree_fallback") else None)
+        elif lay["saves"]:
             idx = lay["window"]
             rows = p[:, :cd].index_select(0, idx.clamp(0, T - 1))
-            if saved is not None:
-                rows = torch.where((idx >= T)[:, None], saved.index_select(0, (idx - T).clamp(min=0)), rows)
+            if saved_conv is not None:
+                rows = torch.where((idx >= T)[:, None], saved_conv.index_select(0, (idx - T).clamp(min=0)), rows)
             rows = torch.where((idx >= 0)[:, None], rows, 0).view(-1, 4, cd)
             parts = ((0, kd), (kd, 2 * kd), (2 * kd, cd))
-            for n, (j, e, r) in enumerate(lay["saves"]):
-                rec = b.saved.setdefault(j, {"states": {}, "kv": {}})["states"].setdefault(e, {"S": {}, "conv": {}})
-                rec["S"][i] = ht[r].clone()
-                rec["conv"][i] = [rows[n, :, lo:hi].T.clone(memory_format=torch.contiguous_format) for lo, hi in parts]
+            for n_idx, (nid, end_pos, slot) in enumerate(lay["saves"]):
+                rec = saved_out.setdefault(nid, {"states": {}, "kv": {}})
+                if tree:
+                    rec["pos"] = end_pos
+                st_rec = rec["states"].setdefault(end_pos, {"S": {}, "conv": {}})
+                st_rec["S"][i] = ht[slot].clone()
+                st_rec["conv"][i] = [
+                    rows[n_idx, :, lo:hi].T.clone(memory_format=torch.contiguous_format) for lo, hi in parts
+                ]
                 if profile:
-                    profile.snapshot(rec["S"][i], rec["conv"][i])
-        y = self._gdn_out(o.reshape(T, nv, m.head_v_dim), z, m)
+                    profile.snapshot(st_rec["S"][i], st_rec["conv"][i])
+        y = self._gdn_out(o.reshape(T, nv, m.head_v_dim), z, m, scratch)
         return mm(y, w["out"])
 
     def _attn_meta(self, b: PackedBatch):
@@ -1298,7 +1394,7 @@ class Qwen35(Backbone):
             r = b.key_ranges
             R = attn_kernel.block_ranges(r[:, 0], r[:, 1], r[:, 2], r[:, 3], cfg["BLOCK_M"], cfg["BLOCK_N"],
                                          exact=True, groups=b.attn_runs)
-            k1 = b.ctx["meta"] if b.ctx is not None else tok
+            k1 = (b.ctx["meta"] or tok) if b.ctx is not None else tok
             from ...kernels.attention_backends import prepare_attention
             attention_metadata = prepare_attention(
                 r.T, R, dtype=self.dtype, head_dim=hd,
@@ -1306,36 +1402,36 @@ class Qwen35(Backbone):
             meta = b.cache["attn"] = (attention_metadata, tok, R, cfg, k1, r.T)
         return meta
 
-    def _attention_fused(self, m, w, x, cos, sin, mask, b: PackedBatch | None = None, i: int = -1, rows=None):
+    @reuse_workspace
+    def _attention_fused(self, m, w, x, cos, sin, mask, b: PackedBatch | None = None, i: int = -1, rows=None, scratch=torch):
         """`rows`: the last layer read only there (Triton kernel): queries and output of those rows, keys and values
         of every row."""
-        T = x.shape[0]
-        hd = m.head_dim
-        nh, nkv = w["heads"]
+        _, tok, R, cfg, k1, qr = mask
+        q, gate, k, v = attention_qkv(m, w, x, rows, cos, sin, scratch)
         if rows is not None:
-            _, tok, R, cfg, k1, qr = mask
-            q, gate, k, v = last_qkv(m, w, x, rows, cos, sin)
             R, qr = rows_ranges(qr, rows, cfg)
             tq = tuple(t.index_select(0, rows) for t in tok)
         else:
-            p = mm(x, w["qkv"])
-            if profile := w.get("_memory_profile"):
-                profile.peak("qkv", p)
-            qg = p[:, : nh * 2 * hd].view(T, nh, 2 * hd)
-            q, gate = qg[..., :hd], qg[..., hd:]
-            k = p[:, nh * 2 * hd: nh * 2 * hd + nkv * hd].view(T, nkv, hd)
-            v = p[:, nh * 2 * hd + nkv * hd:].view(T, nkv, hd)
-            _, tok, R, cfg, k1, qr = mask
-            q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, norm_eps(m.q_norm))
             tq = tok
+        out = scratch.empty(*q.shape, device=q.device, dtype=q.dtype) if scratch is not torch else None
         if b is None or b.ctx is None:
-            o = attn_kernel.attention(q, k, v, k, v, tq, tok, tok, R, m.scaling, 0, cfg, qranges=qr,
+            o = attn_kernel.attention(q, k, v, k, v, tq, tok, tok, R, m.scaling, 0, cfg, out=out, qranges=qr,
                                       backend_metadata=mask[0] if rows is None else None)
-            return mm(gate_out(o, gate), w["o"])
+            return mm(gate_out(o, gate, scratch), w["o"])
+        io = b.cache.get("state_io")
+        if io is not None:
+            k, v = io.stage_external(i, k, v, scratch)
+            io.store(i, k, v)
+            kp, vp = io.pool.kv[i]
+            o = attn_kernel.attention(q, kp, vp, k, v, tq, k1, tok, R, m.scaling, 0, cfg,
+                                      out=out, qranges=qr, block_table=io.block_table, cache_page=io.pool.rows,
+                                      live_spans=io.span_count)
+            return mm(gate_out(o, gate, scratch), w["o"])
         # prefix keys and values from the context buffer: saved ones for resumed jobs, the stream's for the rest
         C, Tp = b.ctx, b.n_prefix_tokens
-        Kc = k.new_empty((C["len"], nkv, hd))
-        Vc = v.new_empty((C["len"], nkv, hd))
+        nkv, hd = k.shape[1:]
+        Kc = scratch.empty(C["len"], nkv, hd, device=k.device, dtype=k.dtype)
+        Vc = scratch.empty(C["len"], nkv, hd, device=v.device, dtype=v.dtype)
         profile = w.get("_memory_profile")
         if profile:
             profile.peak("kv_context", Kc, Vc)
@@ -1343,24 +1439,26 @@ class Qwen35(Backbone):
         Vc.index_copy_(0, C["index"], v[:Tp])
         for j, entry, start in b.resumes:
             c0 = C["start"][j]
+            dst_k, dst_v = Kc[c0:c0 + start], Vc[c0:c0 + start]
             K0, V0 = entry.kv[i]
-            Kc[c0: c0 + start].copy_(K0[:start])
-            Vc[c0: c0 + start].copy_(V0[:start])
+            dst_k.copy_(K0[:start])
+            dst_v.copy_(V0[:start])
             if profile:
-                profile.restore(K0, V0, start)
-        o = attn_kernel.attention(q, Kc, Vc, k, v, tq, k1, tok, R, m.scaling, 0, cfg, qranges=qr,
+                profile.restore(dst_k, dst_v, start)
+        o = attn_kernel.attention(q, Kc, Vc, k, v, tq, k1, tok, R, m.scaling, 0, cfg, out=out, qranges=qr,
                                   backend_metadata=mask[0] if rows is None else None)
         for j in b.marks:
             c0, P = C["start"][j], C["P"][j]
-            b.saved.setdefault(j, {"states": {}, "kv": {}})["kv"][i] = (Kc[c0: c0 + P].clone(), Vc[c0: c0 + P].clone())
+            snapshot = Kc[c0:c0 + P].clone(), Vc[c0:c0 + P].clone()
+            b.saved.setdefault(j, {"states": {}, "kv": {}})["kv"][i] = snapshot
             if profile:
-                profile.snapshot(kv=b.saved[j]["kv"][i])
-        return mm(gate_out(o, gate), w["o"])
+                profile.snapshot(kv=snapshot)
+        return mm(gate_out(o, gate, scratch), w["o"])
 
     # ---- [experimental] single-pass prefix-tree forward (--prefix-tree) ------------
 
     @staticmethod
-    def _gdn_tree_layout(plan, resume_items: list, save_nodes: Sequence[int], device) -> dict:
+    def _gdn_tree_layout(plan, resume_items: list, save_nodes: Sequence[int], device, state_io=None) -> dict:
         """Build Gated DeltaNet flat-kernel layout (`kernels/gdn.py`) for an arbitrary breadth-first TreePlan.
 
         Every TreeNode across all levels becomes one contiguous slot in `cu`. Level-0 slots start from their cached
@@ -1369,7 +1467,12 @@ class Qwen35(Backbone):
         """
         T = int(plan.packed_tokens)
         R = len(resume_items)
-        resume_idx_of = {nid: r for r, (nid, _, _) in enumerate(resume_items)}
+        if state_io is not None:
+            resume_idx_of, cold = state_io.resume_ids(resume_items)
+        else:
+            resume_idx_of = {nid: r for r, (nid, _, _) in enumerate(resume_items)}
+            cold = R
+        starts = {nid: st for nid, _, st in resume_items}
         nodes = plan.nodes
         has_empty_internal = any(not nd.is_leaf and nd.stream_hi <= nd.stream_lo for nd in nodes)
 
@@ -1391,7 +1494,7 @@ class Qwen35(Backbone):
                     node_to_slot[nid] = slot
                     cu.append(nd.stream_hi)
                     if lvl_idx == 0:
-                        first.append(resume_idx_of.get(nid, R))
+                        first.append(resume_idx_of.get(nid, cold))
                     else:
                         h0.append(node_to_slot[nd.parent_id])
                     cnt += 1
@@ -1418,7 +1521,7 @@ class Qwen35(Backbone):
                 else:
                     r = resume_idx_of.get(cur_id)
                     if r is not None:
-                        _, _, st = resume_items[r]
+                        st = starts[cur_id]
                         avail = min(rem, min(4, st))
                         for j in range(avail):
                             out[rem - 1 - j] = T + 4 * r + 3 - j
@@ -1438,7 +1541,7 @@ class Qwen35(Backbone):
                     pre3 = tail_predecessors(nd.parent_id, 3)
                 elif nid in resume_idx_of:
                     r = resume_idx_of[nid]
-                    _, _, st = resume_items[r]
+                    st = starts[nid]
                     pre3 = [T + 4 * r + 4 - d if d <= st else -1 for d in (3, 2, 1)]
                 else:
                     pre3 = [-1, -1, -1]
@@ -1467,17 +1570,11 @@ class Qwen35(Backbone):
             win_rows.extend(tail_predecessors(nid, 4))
 
         cu_np = np.asarray(cu, dtype=np.int64)
-        if not has_empty_internal and len(cu_np) > 1:
-            per = (np.diff(cu_np) + 63) // 64
-            chunks = np.arange(per.sum()) - np.repeat(np.cumsum(per) - per, per)
-            chunks = np.stack([np.repeat(np.arange(len(per)), per), chunks], 1)
-        else:
-            chunks = np.zeros((0, 2), dtype=np.int64)
 
         return {
             "src": torch.from_numpy(src).to(device),
             "cu": torch.from_numpy(cu_np).to(device),
-            "chunks": torch.from_numpy(chunks).to(device),
+            "chunks": _gdn_chunks(cu_np, device), "cold": cold in first,
             "levels": tuple(level_counts),
             "h0": torch.tensor(h0, dtype=torch.int32, device=device),
             "first": torch.tensor(first, dtype=torch.int32, device=device) if (R and not has_empty_internal) else None,
@@ -1487,132 +1584,57 @@ class Qwen35(Backbone):
             "plan": plan if has_empty_internal else None,
         }
 
-    def _gated_delta_tree(self, m, w, x, lay: dict, resume_items: list, saved_out: dict, i: int):
-        """Gated DeltaNet over a breadth-first TreePlan using Flide's TensorCore `gdn.conv` + `gdn.flat`
-        (or exact `gdn_tree_forward` when any internal node is a zero-token fully-cached root)."""
-        from ...kernels.fla.modules.norm.l2norm import l2norm_fwd
-        from ...kernels.fla.utils.hardware import custom_device_ctx
-
-        T = x.shape[0]
-        kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
-        cd = 2 * kd + vd
-        p = mm(x, w["in"])
-        if profile := w.get("_memory_profile"):
-            profile.peak("gdn_projection", p)
-        z = p[:, cd : cd + vd]
-        S0 = saved_conv = None
-        if resume_items:
-            R = len(resume_items)
-            ref = resume_items[0][1].states[resume_items[0][2]]["S"][i]
-            S0 = torch.zeros((R + 1,) + tuple(ref.shape), device=x.device, dtype=torch.float32)
-            saved_conv = p.new_empty(4 * R, cd)
-            for r, (_, entry, start) in enumerate(resume_items):
-                st = entry.states[start]
-                S0[r].copy_(st["S"][i])
-                saved_conv[4 * r : 4 * r + 4].copy_(torch.cat(st["conv"][i]).T)
-        fused = m.head_k_dim == 128
-        with custom_device_ctx(x.device.index):
-            a, beta = gdn.gates(p, nv)
-            q, k, v = gdn.conv(p, w["conv"], lay["src"], kd, vd, saved=saved_conv, l2norm_heads=128 if fused else 0)
-            q, k = q.view(1, T, m.num_k_heads, m.head_k_dim), k.view(1, T, m.num_k_heads, m.head_k_dim)
-            if not fused:
-                q, k = l2norm_fwd(q)[0], l2norm_fwd(k)[0]
-            if lay.get("use_gdn_tree_fallback"):
-                g_decay = -torch.exp(m.A_log.float()) * F.softplus(a[0].float() + m.dt_bias.float())
-                res_map = {nid: entry.states[st]["S"][i] for nid, entry, st in resume_items}
-                o, ht, _ = gdn_tree_forward(
-                    q[0], k[0], v.view(T, nv, m.head_v_dim), g_decay, beta[0],
-                    lay["plan"], scale=m.head_k_dim ** -0.5, resume_states=res_map,
-                )
-            else:
-                o, ht = gdn.flat(
-                    q, k, v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias,
-                    lay["cu"], lay["chunks"], lay["levels"], lay["h0"],
-                    resume=S0, resume_idx=lay["first"],
-                )
-        if profile:
-            profile.peak("gdn_states", ht)
-        if lay["saves"]:
-            idx = lay["window"]
-            rows = p[:, :cd].index_select(0, idx.clamp(0, T - 1))
-            if saved_conv is not None:
-                rows = torch.where((idx >= T)[:, None], saved_conv.index_select(0, (idx - T).clamp(min=0)), rows)
-            rows = torch.where((idx >= 0)[:, None], rows, 0).view(-1, 4, cd)
-            parts = ((0, kd), (kd, 2 * kd), (2 * kd, cd))
-            for n_idx, (nid, end_pos, slot) in enumerate(lay["saves"]):
-                rec = saved_out.setdefault(nid, {"pos": end_pos, "states": {}, "kv": {}})
-                st_rec = rec["states"].setdefault(end_pos, {"S": {}, "conv": {}})
-                st_rec["S"][i] = ht[slot].clone()
-                st_rec["conv"][i] = [
-                    rows[n_idx, :, lo:hi].T.clone(memory_format=torch.contiguous_format) for lo, hi in parts
-                ]
-                if profile:
-                    profile.snapshot(st_rec["S"][i], st_rec["conv"][i])
-        y = self._gdn_out(o.reshape(T, nv, m.head_v_dim), z, m)
-        return mm(y, w["out"])
-
+    @reuse_workspace
     def _attention_tree_layer(
         self, m, w, x, cos, sin, plan, key_ranges_dev, page_table_dev,
-        resume_items: list, save_chains: dict, saved_out: dict, i: int, rows=None, arena=None,
-    ):
+        resume_items: list, save_chains: dict, saved_out: dict, i: int, rows=None, arena=None, shared_io=None, scratch=torch):
         """Full-attention over a breadth-first TreePlan using TensorCore-tiled 3/4-span `attention_tree`."""
-        T = x.shape[0]
-        hd = m.head_dim
-        nh, nkv = w["heads"]
-        if rows is not None and not save_chains:
-            q, gate, k, v = last_qkv(m, w, x, rows, cos, sin)
-            kr = key_ranges_dev[:, rows].contiguous()
-        else:
-            p = mm(x, w["qkv"])
-            if profile := w.get("_memory_profile"):
-                profile.peak("qkv", p)
-            qg = p[:, : nh * 2 * hd].view(T, nh, 2 * hd)
-            q, gate = qg[..., :hd], qg[..., hd:]
-            k = p[:, nh * 2 * hd : nh * 2 * hd + nkv * hd].view(T, nkv, hd)
-            v = p[:, nh * 2 * hd + nkv * hd :].view(T, nkv, hd)
-            q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, norm_eps(m.q_norm))
-            if rows is not None:
-                q_use = q.index_select(0, rows)
-                gate = gate.index_select(0, rows)
-                kr = key_ranges_dev[:, rows].contiguous()
-            else:
-                q_use = q
-                kr = key_ranges_dev
-            if save_chains:
-                for nid, (end_pos, spans, res_entry) in save_chains.items():
-                    k_parts, v_parts = [], []
-                    if res_entry is not None:
-                        entry, st = res_entry
-                        if isinstance(entry.kv, dict) and i in entry.kv:
-                            K0, V0 = entry.kv[i]
-                            k_parts.append(K0[:st])
-                            v_parts.append(V0[:st])
-                        elif (
-                            arena is not None
-                            and i in getattr(arena, "k_pools", {})
-                            and isinstance(entry.kv, dict)
-                            and "pages" in entry.kv
-                        ):
-                            pg = int(plan.page_size)
-                            kp_a, vp_a = arena.k_pools[i], arena.v_pools[i]
-                            for p_idx, phys_pg in enumerate(entry.kv["pages"]):
-                                rem = min(pg, st - p_idx * pg)
-                                if rem <= 0:
-                                    break
-                                k_parts.append(kp_a[phys_pg * pg : phys_pg * pg + rem])
-                                v_parts.append(vp_a[phys_pg * pg : phys_pg * pg + rem])
-                    for lo, hi in spans:
-                        k_parts.append(k[lo:hi])
-                        v_parts.append(v[lo:hi])
-                    K_s = k_parts[0].clone() if len(k_parts) == 1 else torch.cat(k_parts, dim=0)
-                    V_s = v_parts[0].clone() if len(v_parts) == 1 else torch.cat(v_parts, dim=0)
-                    saved_out.setdefault(nid, {"pos": end_pos, "states": {}, "kv": {}})["kv"][i] = (K_s, V_s)
-                    if profile:
-                        profile.snapshot(kv=(K_s, V_s))
-            q = q_use
+        # Keep the full projection for snapshots, including on the last layer.
+        q, gate, k, v = attention_qkv(m, w, x, None if save_chains else rows, cos, sin, scratch)
+        nkv, hd = k.shape[1:]
+        kr = key_ranges_dev if rows is None else key_ranges_dev[:, rows].contiguous()
+        if rows is not None and save_chains:
+            q, gate = q.index_select(0, rows), gate.index_select(0, rows)
+        profile = w.get("_memory_profile")
+        if shared_io is not None:
+            shared_io.store(i, k, v)
+        elif save_chains:
+            for nid, (end_pos, spans, res_entry) in save_chains.items():
+                k_parts, v_parts = [], []
+                if res_entry is not None:
+                    entry, st = res_entry
+                    if isinstance(entry.kv, dict) and i in entry.kv:
+                        K0, V0 = entry.kv[i]
+                        k_parts.append(K0[:st])
+                        v_parts.append(V0[:st])
+                    elif (
+                        arena is not None
+                        and i in getattr(arena, "k_pools", {})
+                        and isinstance(entry.kv, dict)
+                        and "pages" in entry.kv
+                    ):
+                        pg = int(plan.page_size)
+                        kp_a, vp_a = arena.k_pools[i], arena.v_pools[i]
+                        for p_idx, phys_pg in enumerate(entry.kv["pages"]):
+                            rem = min(pg, st - p_idx * pg)
+                            if rem <= 0:
+                                break
+                            k_parts.append(kp_a[phys_pg * pg : phys_pg * pg + rem])
+                            v_parts.append(vp_a[phys_pg * pg : phys_pg * pg + rem])
+                for lo, hi in spans:
+                    k_parts.append(k[lo:hi])
+                    v_parts.append(v[lo:hi])
+                K_s = k_parts[0].clone() if len(k_parts) == 1 else torch.cat(k_parts, dim=0)
+                V_s = v_parts[0].clone() if len(v_parts) == 1 else torch.cat(v_parts, dim=0)
+                saved_out.setdefault(nid, {"pos": end_pos, "states": {}, "kv": {}})["kv"][i] = (K_s, V_s)
+                if profile:
+                    profile.snapshot(kv=(K_s, V_s))
 
         k_pool = v_pool = pt = None
-        if plan.has_cached_span0 and resume_items:
+        if shared_io is not None and plan.has_cached_span0 and resume_items:
+            k_pool, v_pool = shared_io.pool.kv[i]
+            pt = shared_io.block_table
+        elif plan.has_cached_span0 and resume_items:
             pg = int(plan.page_size)
             use_arena_pool = (
                 arena is not None
@@ -1653,11 +1675,12 @@ class Qwen35(Backbone):
 
         o = attention_tree(
             q, k, v, kr, scale=m.scaling,
-            k_pool=k_pool, v_pool=v_pool, page_table=pt, page_size=int(plan.page_size),
+            k_pool=k_pool, v_pool=v_pool, page_table=pt, scratch=scratch, page_size=shared_io.pool.rows if shared_io is not None else int(plan.page_size),
         )
-        return mm(gate_out(o, gate), w["o"])
+        return mm(gate_out(o, gate, scratch), w["o"])
 
     @torch.inference_mode()
+    @with_workspace
     def forward_tree(
         self,
         plan,
@@ -1666,6 +1689,7 @@ class Qwen35(Backbone):
         save_nodes: Sequence[int] = (),
         inputs_embeds: torch.Tensor | None = None,
         arena=None,
+        state_io=None,
     ):
         """Single-pass breadth-first prefix-tree forward for --prefix-tree.
 
@@ -1673,7 +1697,15 @@ class Qwen35(Backbone):
         """
         T = int(plan.packed_tokens)
         dev = self.device
-        if inputs_embeds is not None:
+        ws = getattr(self, "layer_workspace", None)
+        inputs = None
+        if ws is not None and ws.pool is not None and inputs_embeds is None and plan.pos3 is None:
+            inputs = ws.input_buffer(2 * T * 8)
+        if inputs is not None:
+            columns = np.stack((plan.input_ids, plan.positions), dtype=np.int64)
+            ids, positions = inputs.view(torch.long).view(2, T).copy_(torch.from_numpy(columns)).unbind()
+            h = self.lm.embed_tokens(ids)
+        elif inputs_embeds is not None:
             if int(inputs_embeds.shape[0]) != T:
                 raise ValueError(f"inputs_embeds has {inputs_embeds.shape[0]} rows for TreePlan of {T} tokens")
             h = inputs_embeds.to(device=dev, dtype=self.dtype)
@@ -1683,15 +1715,19 @@ class Qwen35(Backbone):
         if plan.pos3 is not None:
             pos3 = torch.as_tensor(plan.pos3, dtype=torch.long, device=dev).view(3, 1, T)
         else:
-            pos3 = torch.as_tensor(plan.positions, dtype=torch.long, device=dev).view(1, 1, T).expand(3, 1, T)
+            if inputs is None:
+                positions = torch.as_tensor(plan.positions, dtype=torch.long, device=dev)
+            pos3 = positions.view(1, 1, T).expand(3, 1, T)
         cos, sin = self.lm.rotary_emb(h[None], pos3)
         cos, sin = cos[0], sin[0]
 
         resume_items = [(nid, entry, st) for nid, (entry, st) in (resumes or {}).items()]
         resume_by_nid = {nid: (entry, st) for nid, entry, st in resume_items}
-        lay = self._gdn_tree_layout(plan, resume_items, save_nodes, dev)
-        key_ranges_dev = torch.as_tensor(plan.key_ranges, dtype=torch.int32, device=dev)
-        page_table_dev = torch.as_tensor(plan.page_table, dtype=torch.int32, device=dev)
+        lay = self._gdn_tree_layout(plan, resume_items, save_nodes, dev, state_io)
+        maps = ws if state_io is not None and ws is not None and ws.pool is not None else None
+        if state_io is None:
+            key_ranges_dev = torch.as_tensor(plan.key_ranges, dtype=torch.int32, device=dev)
+            page_table_dev = torch.as_tensor(plan.page_table, dtype=torch.int32, device=dev)
 
         # Precompute ancestor stream spans for any node whose KV is being saved into RadixKVArena.
         save_chains: dict[int, tuple[int, list[tuple[int, int]], Any]] = {}
@@ -1717,39 +1753,18 @@ class Qwen35(Backbone):
             device=dev,
         )
         saved_out: dict[int, dict] = {}
-        top = self.num_layers
-        order = self.layer_order(top)
-        last = top - 1 if self.layer_types[top - 1] != "linear_attention" and not order[-1][2] else -1
+        if state_io is not None:
+            state_io.bind(lay, saved_out, tree=True)
+            state_io.tree(plan, resume_items, save_chains, maps)
+            key_ranges_dev, page_table_dev = state_io.tree_ranges, state_io.block_table
 
-        h = self.stream(h)
-        n0 = self.layers[0].input_layernorm
-        x = rms(h, n0.weight, norm_eps(n0), self.xdtype)
-        start = None
-        for p_idx, (i, first_flag, end_flag) in enumerate(order):
-            layer = self.layers[i]
-            if first_flag:
-                start = h
-            w = self._w[i]
+        def mix(layer, w, x, i, rows):
             if self.layer_types[i] == "linear_attention":
-                d = self._gated_delta_tree(layer.linear_attn, w, x, lay, resume_items, saved_out, i)
-            else:
-                if i == last:
-                    d = self._attention_tree_layer(
-                        layer.self_attn, w, x, cos, sin, plan, key_ranges_dev, page_table_dev,
-                        resume_items, save_chains, saved_out, i, rows=read_rows, arena=arena,
-                    )
-                    n2 = layer.post_attention_layernorm
-                    h, x = add_rms(h.index_select(0, read_rows), d, n2.weight, norm_eps(n2), self.xdtype)
-                    h = h + ffn(w, x)
-                    return final_norm(self.lm.norm, h), saved_out
-                d = self._attention_tree_layer(
-                    layer.self_attn, w, x, cos, sin, plan, key_ranges_dev, page_table_dev,
-                    resume_items, save_chains, saved_out, i, arena=arena,
-                )
-            n2 = layer.post_attention_layernorm
-            h, x = add_rms(h, d, n2.weight, norm_eps(n2), self.xdtype)
-            d = ffn(w, x)
-            h, x = self.next_input(h, d, order[p_idx + 1][0] if p_idx + 1 < len(order) else None, start if end_flag else None)
-        return final_norm(self.lm.norm, h.index_select(0, read_rows)), saved_out
+                return self._gated_delta(layer.linear_attn, w, x, lay, resume_items, saved_out, i, tree=True)
+            return self._attention_tree_layer(
+                layer.self_attn, w, x, cos, sin, plan, key_ranges_dev, page_table_dev,
+                resume_items, save_chains, saved_out, i, rows=rows, arena=arena, shared_io=state_io,
+            )
 
-# SPDX-License-Identifier: Apache-2.0
+        out = self._forward_layers(h, self.num_layers, {FINAL: read_rows}, inputs_embeds, mix, tree=True)
+        return out[FINAL], saved_out

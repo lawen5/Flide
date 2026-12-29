@@ -23,6 +23,20 @@ class Backbone:
     # embeds media inside the branches (formats.base.Plan.branch_media) with `embed_media`
     branch_media: ClassVar[bool] = False
 
+    # Runtime layout and prefix execution are independent. Confirm the actual
+    # rank-local shapes through memory_spec() after loading the weights.
+    runtime_workspace: ClassVar[bool] = False
+    unified_prefix: ClassVar[bool] = False
+
+    def memory_spec(self, mark_dtype="fp32"):
+        """Declare physical cache and scratch layouts after loading, or use backend-owned memory."""
+        return None
+
+    @classmethod
+    def prefix_hit_graphs(cls, config):
+        """Optional graph runner with address tables bound at replay time."""
+        return None
+
     device: Any
     dtype: Any
     num_layers: int

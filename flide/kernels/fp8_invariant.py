@@ -98,14 +98,17 @@ _sms = None
 
 
 def mm_scaled(xq: torch.Tensor, sx: torch.Tensor, q: torch.Tensor, sw: torch.Tensor, out_dtype: torch.dtype,
-              cfg: tuple | None = None) -> torch.Tensor:
+              cfg: tuple | None = None, *, out=None) -> torch.Tensor:
     """(xq [M, K] * sx[M]) @ (q [N, K] * sw[N]).T in `out_dtype`, float8 operands with unit stride along K, summed in
     float32 in one fixed order; `cfg` forces a tile shape (tests)."""
     global _sms
     M, K = xq.shape
     N = q.shape[0]
     sx, sw = sx.reshape(-1), sw.reshape(-1)
-    y = torch.empty((M, N), dtype=out_dtype, device=xq.device)
+    if out is not None and (out.shape != (M, N) or out.dtype != out_dtype or out.device != xq.device
+                            or out.stride(1) != 1 or out.stride(0) < N):
+        raise ValueError("expected a row-major FP8 product output with matching shape, dtype and device")
+    y = out if out is not None else torch.empty((M, N), dtype=out_dtype, device=xq.device)
     if M == 0:
         return y
     tma = (gpu.tma(xq.device) and K % 16 == 0 and xq.stride(0) % 16 == 0

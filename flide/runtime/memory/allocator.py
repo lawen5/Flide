@@ -40,6 +40,10 @@ class IdAllocator:
         self.first = self.next_id = first
         self.recycled: set[int] = set()
         self.resources: dict[int, Resource] = {}
+        # Count a physical ID once, even when many readers or fences hold it.
+        # Idle cache references alone never prevent reclamation.
+        self.busy: set[int] = set()
+        self.busy_version = 0
 
     @property
     def free(self):
@@ -61,25 +65,41 @@ class IdAllocator:
         self.resources.update({i: Resource() for i in ids})
         self.recycled.difference_update(ids)
         if ids:
+            self.busy.update(ids)
+            self.busy_version += 1
             self.next_id = max(self.next_id, ids[-1] + 1)
 
     def undo(self, ids, previous_next):
         self.next_id = previous_next
+        self.busy.difference_update(ids)
+        self.busy_version += 1
         for i in ids:
             self.resources.pop(i, None)
             if i < previous_next:
                 self.recycled.add(i)
 
     def adjust(self, ids, *, active=0, cached=0, pending=0, seal=False):
+        if not ids:
+            return
+        before = len(self.busy)
+        delta = active + pending
         for i in ids:
             resource = self.resources[i]
             resource.active += active
             resource.cached += cached
             resource.pending += pending
             resource.sealed |= seal
+            if delta > 0 and resource.active + resource.pending == delta:
+                self.busy.add(i)
+            elif delta < 0 and not (resource.active or resource.pending):
+                self.busy.remove(i)
             if not (resource.active or resource.cached or resource.pending):
                 del self.resources[i]
                 self.recycled.add(i)
+        # All IDs get the same delta, so membership can only change in one
+        # direction. Moving active references to pending leaves it unchanged.
+        if len(self.busy) != before:
+            self.busy_version += 1
 
     def restore(self, ids):
         """Undo a provisional eviction. Cached IDs always remain sealed."""
@@ -93,6 +113,7 @@ class IdAllocator:
         assert self.first <= self.next_id <= self.first + self.spec.capacity
         assert len(self.recycled) + len(self.resources) == self.next_id - self.first
         assert self.recycled.isdisjoint(self.resources)
+        assert self.busy == {i for i, r in self.resources.items() if r.active or r.pending}
         assert all(self.first <= i < self.next_id for i in self.recycled)
         for i, r in self.resources.items():
             assert self.first <= i < self.next_id

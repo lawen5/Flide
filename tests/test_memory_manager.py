@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from flide.backbones.qwen35.memory_spec import memory_spec
+
 from flide.runtime.diagnostics import diagnostics
 from flide.runtime.engine import Engine
 from flide.runtime.memory import Demand, HybridMemoryManager, Lease, MemoryBudget, PoolSpec, ResourceIDs
@@ -46,7 +48,16 @@ def test_qwen35_plan_matches_knowline_p0_and_includes_dump_page():
                          _w=[{"heads": (8, 2)}] * 24, dtype=torch.bfloat16, device="cpu")
     slot = 18874368 + 884736
     page = 64 * 12288
+    assert memory_spec(bb).row_bytes == 12288
+    from flide.runtime.memory.block_pool import BlockPool
+    plan = BlockPool.plan(memory_spec(bb, "fp32"), 10 << 30, 1024)
+    assert plan.planned_bytes <= 10 << 30
+    assert plan.state_slots.unit_bytes == 90 * 12288
+    assert BlockPool.plan(memory_spec(bb, "fp32"), (18 + 12) * 90 * 12288 - 1, 1024) is None
+    assert BlockPool.plan(memory_spec(bb, "fp32"), (18 + 12) * 90 * 12288, 1024) is not None
+    assert BlockPool.plan(memory_spec(bb, "bf16"), 10 << 30, 1024).state_slots.unit_bytes < plan.state_slots.unit_bytes
     total = 2 * slot + 6 * page + 512 + 17
+    bb.memory_spec = lambda: memory_spec(bb)
     budget = MemoryBudget.for_qwen35(bb, total, state_slots=2, workspace_blocks=2, block_bytes=256)
     assert budget.pools == (PoolSpec(5, page), PoolSpec(2, slot), PoolSpec(2, 256))
     engine = Engine.__new__(Engine)
@@ -127,6 +138,52 @@ def test_independent_events_for_shared_ids_and_out_of_order_completion():
     slow.ready = True
     with m.reserve(Demand(1)) as c:
         assert c.ids.kv_pages == (1,)
+    check(m, empty=True)
+
+
+def test_admission_retires_later_stream_without_waiting_on_first():
+    from flide.runtime.memory.admission import wait_for_capacity
+
+    m = manager(states=3)
+    slow, fast = Event(), Event()  # neither has a synchronize() method
+    first = m.reserve(Demand(state_slots=2))
+    second = m.reserve(Demand(state_slots=1))
+    slot = second.ids.state_slots
+    first.release(event=slow)
+    second.release(event=fast)
+    assert m.busy_count() == 3
+    fast.ready = True
+    assert wait_for_capacity(m)
+    assert not slow.ready and m.busy_count() == 2
+    with m.reserve(Demand(state_slots=1)) as reused:
+        assert reused.ids.state_slots == slot
+        assert m.busy_count() == 3
+    assert m.busy_count() == 2
+    slow.ready = True
+    assert m.collect() == 1 and not m.busy_count()
+    check(m, empty=True)
+
+
+def test_shared_block_range_validates_ownership_and_retirement():
+    m = manager(states=5)
+    src = m.reserve(Demand(state_slots=3))
+    dst = m.reserve(Demand(state_slots=2))
+    shared = src.ids.state_slots[1:]
+    original = dst.ids
+    with pytest.raises(ValueError):
+        m.share_into(dst, src, 1, shared[::-1])
+    assert dst.ids == original
+    m.share_into(dst, src, 1, shared)
+    with pytest.raises(ValueError):
+        m.share_into(dst, src, 1, shared)
+    assert m.busy_count() == 5 and not dst.is_writable("state_slots", shared[0])
+    event = Event()
+    src.release(event=event)
+    assert m.busy_count() == 5
+    event.ready = True
+    m.collect()
+    assert m.busy_count() == 4
+    dst.release()
     check(m, empty=True)
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ..states import _bytes
+from .memory.checkpoint import PrefixCheckpoint
 
 
 class MemoryProfile:
@@ -77,6 +78,13 @@ def decoder_memory(engine, bb):
                 if isinstance(i, int):
                     layers[i]["kv_bytes"] += _bytes(pair)
         for mark in states.values():
+            if isinstance(mark, PrefixCheckpoint):
+                for i, (k, v) in mark.pool.kv.items():
+                    layers[i]["kv_bytes"] += mark.position * (k[0, 0].nbytes + v[0, 0].nbytes)
+                for i, (gdn, conv) in mark.pool.layer_bytes.items():
+                    layers[i]["gdn_bytes"] += gdn
+                    layers[i]["conv_bytes"] += conv
+                continue
             for key, field in (("S", "gdn_bytes"), ("conv", "conv_bytes")):
                 for i, tensors in mark.get(key, {}).items():
                     layers[i][field] += _bytes(tensors)

@@ -117,7 +117,7 @@ def _gpus(replicas: int, tp: int, device: str) -> list[str]:
 def run(args) -> None:
     import uvicorn
 
-    from .. import formats, settings
+    from .. import backbones, formats, settings
     from ..runtime.engine import Engine, model_config, resolve_model
     from .admission import Admission
     from .server import create_app
@@ -136,10 +136,13 @@ def run(args) -> None:
     if args.no_meta:
         os.environ["FLIDE_NO_META"] = "1"
     if args.vllm_kv:   # in the environment too, for the planning processes of --frontends
+        if args.tp > 1:
+            raise SystemExit("--vllm-kv requires --tp 1 because imported KV is local to one GPU")
         from ..integrations.vllm_kv import ENV
 
         os.environ[ENV] = os.path.abspath(args.vllm_kv)
-        if not args.session_cache_gb:   # vLLM's keys and values go to the session cache
+        args.experimental_prefix_tree = True  # Imported KV must be available to later requests.
+        if not args.session_cache_gb:
             args.session_cache_gb = "auto"
         if args.session_min_tokens is None:   # agent conversations are often shorter than the default floor
             args.session_min_tokens = 256
@@ -150,7 +153,13 @@ def run(args) -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     model_dir = resolve_model(args.model)
-    family = formats.detect(model_dir, model_config(model_dir), args.format)
+    config = model_config(model_dir)
+    family = formats.detect(model_dir, config, args.format)
+    if (args.frontends or args.replicas > 1) and args.experimental_prefix_tree and args.session_mark_dtype == "auto":
+        run_dir = family.run_dir(model_dir)
+        args.session_mark_dtype = settings.resolve_mark_dtype(
+            config if run_dir == model_dir else model_config(run_dir), "auto"
+        )
     if args.replicas > 1:
         refused = [flag for on, flag in ((not args.device.startswith("cuda"), f"--device {args.device}"),
                                          (args.vllm_kv, "--vllm-kv")) if on]
@@ -177,6 +186,17 @@ def run(args) -> None:
         loras = lora_dirs(args.lora, model_dir, taken)
     if args.experimental_prefix_tree and not args.session_cache_gb:
         args.session_cache_gb = "auto"
+    # The online batcher uses every flat graph. Capture them before sizing
+    # the runtime pool so their resident allocations are already paid.
+    capture_options = {}
+    if not args.no_cuda_graphs and str(args.device).startswith("cuda"):
+        run_dir = getattr(family, "run_dir", lambda path: path)(model_dir)
+        run_config = config if run_dir == model_dir else model_config(run_dir)
+        kind = getattr(run_config, "model_type", None)
+        cls = backbones.get(kind) if isinstance(kind, str) else None
+        flat_disabled = args.experimental_prefix_tree and (args.tp > 1 or getattr(cls, "unified_prefix", False))
+        if getattr(cls, "runtime_workspace", False) and not flat_disabled:
+            capture_options["capture"] = True
     options = {"calibration": args.calibration, "max_branch_tokens": args.max_branch_tokens,
                "max_request_tokens": args.max_request_tokens, "media_root": args.media_root,
                "allow_media_urls": args.allow_media_urls or None,
@@ -204,7 +224,7 @@ def run(args) -> None:
                               prefill_chunk=args.prefill_chunk, batch_invariant=args.batch_invariant,
                               stream_cache_gb=args.stream_cache_gb,
                               experimental_prefix_tree=args.experimental_prefix_tree,
-                              session_mark_dtype=args.session_mark_dtype,
+                              session_mark_dtype=args.session_mark_dtype, **capture_options,
                               **_family_options(family, options))
         batcher_options = dict(planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms, **round_options)
         limits = (args.max_running_requests, args.max_queued_requests) if admission is not None else None
@@ -226,9 +246,7 @@ def run(args) -> None:
         log.info("serving %d LoRA adapters on %s: %s", len(loras), name, ", ".join(loras))
     shared = {}
     if args.vllm_kv:   # the vLLM process's weights too, where the backbone builds on them (backbones/load.share_into)
-        from .. import backbones
-
-        kind = model_config(model_dir).model_type
+        kind = config.model_type
         try:
             takes = getattr(backbones.get(kind), "vllm_weights", False)
         except ValueError:
@@ -245,7 +263,7 @@ def run(args) -> None:
                     prefill_chunk=args.prefill_chunk, batch_invariant=args.batch_invariant, adapters=union,
                     stream_cache_gb=args.stream_cache_gb,
                     experimental_prefix_tree=args.experimental_prefix_tree,
-                    session_mark_dtype=args.session_mark_dtype,
+                    session_mark_dtype=args.session_mark_dtype, **capture_options,
                     **_family_options(family, options))
     from ..runtime.online import Batcher, RadixBatcher
 
@@ -325,21 +343,23 @@ def add_parser(sub) -> None:
     s.add_argument("--max-branch-tokens", type=int, default=None)
     s.add_argument("--max-request-tokens", type=int, default=None)
     s.add_argument("--session-cache-gb", type=_cache_size, default=0.0,
-                   help="GPU memory for saved prefix states; a request that extends an earlier prefix resumes from it; auto: the memory left once the model is up")
+                   help="Managed CUDA pool budget per GPU in GiB for workspace and KV/state (0 or auto: automatic). "
+                        "Use --prefix-tree for cross-request reuse. Other backbones: session cache size")
     s.add_argument("--stream-cache-gb", type=float, default=2.0,
                    help="GPU memory for the states of live streams (stream_id); past it the streams fed least recently are let go")
     s.add_argument("--session-min-tokens", type=int, default=None,
-                   help="shortest prefix the session cache saves (default: by model size, 2048 to 256)")
+                   help="shortest prefix saved (inclusive, default 1024 with the unified pool, otherwise 2048 to 256 by model size)")
     s.add_argument("--prefix-tree", dest="experimental_prefix_tree", action="store_true",
-                   help="[experimental] enable single-pass prefix-tree forking and Patricia RadixKVArena (default off; "
-                        "keeps default 2-span kernels untouched and stores bit-exact fp32 checkpoints)")
-    s.add_argument("--session-mark-dtype", default="fp32", choices=["fp32", "bf16"],
-                   help="[experimental] Gated DeltaNet checkpoint precision for --prefix-tree: fp32 "
-                        "(default, bit-exact) or bf16 (opt-in, 2x smaller mark HBM; refused with --batch-invariant)")
+                   help="[experimental] share prefixes and enable automatic session caching. Qwen3.5 "
+                        "uses a dedicated workspace and a shared KV/state pool")
+    s.add_argument("--session-mark-dtype", default="auto", choices=["auto", "fp32", "bf16"],
+                   help="GDN checkpoint storage for --prefix-tree. auto follows model "
+                        "mamba_ssm_dtype (fallback fp32). bf16 is incompatible with --batch-invariant")
     s.add_argument("--prefill-chunk", type=int, default=0,
-                   help="run a prefix longer than this many tokens in chunks of it on the packed path, so a forward's activations stay bounded (a multiple of 64; 0, the default: whole). Qwen3.5 without --tp; with CUDA graphs on, the packed path takes prefixes past 16384 tokens. LFM2 and LFM3 run a prefix whole and its per-token work in chunks of it")
+                   help="fixed packed prefill chunk size in tokens (a multiple of 64, default 0 runs whole). Qwen3.5 checks unified pool capacity at startup and queues requests under temporary pressure. CUDA graphs may run eligible requests whole. LFM2 and LFM3 chunk per-token work only")
     s.add_argument("--vllm-kv", default=None, metavar="DIR",
-                   help="the directory of a vLLM server's FlideConnector on this GPU: a request's vllm_ref asks its "
+                   help="directory of a local vLLM FlideConnector (requires --tp 1, enables --prefix-tree). "
+                        "A request's vllm_ref asks its "
                         "questions after that vLLM request's conversation, from vLLM's keys and values; Qwen2.5 and "
                         "Qwen3 also run on vLLM's copy of the weights")
     s.add_argument("--planners", type=int, default=4, help="CPU threads that render and tokenize requests")

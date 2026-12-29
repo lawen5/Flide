@@ -128,10 +128,14 @@ class Fp8BlockWeight:
         return y
 
     def into(self, x: torch.Tensor, out: torch.Tensor) -> None:
-        if self.tail is None and out.is_contiguous():
-            mm_blocks(x, self.q, self.scales, self.out_dtype, out)
-        else:
+        if not out.is_contiguous() or out.dtype != self.out_dtype:
             out.copy_(self(x))
+            return
+        # The block kernel takes the output row stride explicitly.
+        n = self.q.shape[0]
+        mm_blocks(x, self.q, self.scales, self.out_dtype, out if self.tail is None else out[:, :n])
+        if self.tail is not None:
+            out[:, n:].copy_(mm(x, self.tail))
 
 
 def dequantized(q: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:

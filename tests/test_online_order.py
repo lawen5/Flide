@@ -6,6 +6,7 @@ not overtaken by short ones that come after it would be done.
 """
 import concurrent.futures as cf
 import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -35,6 +36,9 @@ def batcher(sessions, rate=0.0, max_tokens=8192):
     b.q = _Pending()
     b.ordered = sessions is not None
     b._waiting = []
+    b._count = threading.Lock()
+    b.runtime_capacity_errors = b.runtime_failures = 0
+    b.reordered = b.starvation_protected = 0
     b._computed, b._busy, b._last = (int(rate), 1.0, 0.0) if rate else (0, 0.0, 0.0)
     return b
 
@@ -119,3 +123,94 @@ if __name__ == "__main__":
     main()
 
 # SPDX-License-Identifier: Apache-2.0
+
+
+def test_failed_launch_never_replays_independent_or_live_requests():
+    from flide.runtime.memory.budget import WorkspaceCapacityError
+
+    b = batcher(None)
+    calls = []
+
+    def launch(plans, mode):
+        calls.append([p.name for p in plans])
+        raise WorkspaceCapacityError("injected after launch")
+
+    b.engine.forward_launch = launch
+    for stream in (None, "live"):
+        items = [put(b, name, 0, 1, 1) for name in ("long", "ok")]
+        items[1].plan.stream = stream
+        assert not list(b._launch_rounds(items))
+        assert all(isinstance(it.future.exception(0), WorkspaceCapacityError) for it in items)
+    assert calls == [["long", "ok"], ["long", "ok"]]
+    assert b.runtime_capacity_errors == b.runtime_failures == 2
+
+
+def test_collection_failure_does_not_replay():
+    b = batcher(None)
+    calls = []
+
+    def collect(launched):
+        calls.append(launched)
+        raise RuntimeError("injected collection failure")
+
+    b.engine.forward_collect = collect
+    items = [put(b, name, 0, 1, 1) for name in ("first", "second")]
+    b._deliver(items, "submitted", 0)
+    assert calls == ["submitted"]
+    assert all(isinstance(it.future.exception(0), RuntimeError) for it in items)
+    assert b.runtime_failures == 1 and b.runtime_capacity_errors == 0
+
+
+def test_rank_only_four_and_protect_after_one_submission():
+    b = batcher(object(), rate=10000, max_tokens=100)
+    head, second, third, fourth, fifth = [
+        put(b, str(i), 0, 100, cost) for i, cost in enumerate((95, 80, 70, 20, 1))]
+    selected = b._take_ordered(False)
+    assert selected == [fourth]  # Fifth would have won an unbounded sort.
+    assert head.bypasses == 0
+    b._record_launch(selected)
+    assert head.bypasses == 1 and b.reordered == 1
+    put(b, "arrival", 0, 100, 1)
+    protected = b._take_ordered(False)
+    assert protected == [head]
+    b._record_launch(protected)
+    assert b.starvation_protected == 1
+    assert b._take_ordered(False) == [fifth]
+
+
+def test_deferred_head_refresh_and_cancellation():
+    b = batcher(object(), rate=10000, max_tokens=300)
+    a, b1, c = [put(b, name, 0, 100, cost) for name, cost in zip("abc", (80, 60, 70))]
+    assert b._take_ordered(False) == [b1, c, a]
+    # Only b fit. Restore FIFO for the remaining two before the next selection.
+    b._waiting[:0] = [c, a]
+    b._record_launch([b1])
+    assert a.bypasses == 1
+    a.future.cancel()
+    c.plan.cost = 1
+    put(b, "new", 0, 100, 20)
+    assert b._take_ordered(False) == [c]
+    assert c.cost == 1 and b.starvation_protected == 0
+
+
+def test_bad_estimate_does_not_block_other_requests():
+    b = batcher(object(), rate=10000, max_tokens=10)
+    bad, good = [put(b, name, 0, 10, cost) for name, cost in (("bad", 9), ("good", 2))]
+    b._pull(0)
+
+    def estimate(plan):
+        if plan is bad.plan:
+            raise ValueError("invalid prefix")
+        return plan.cost
+
+    b.engine.cost = estimate
+    assert b._take_ordered(False) == [good]
+    assert isinstance(bad.future.exception(0), ValueError)
+
+
+def test_pooled_requests_beyond_window_share_round():
+    b = batcher(object(), rate=10000, max_tokens=12)
+    b.engine.state_pool = object()
+    items = [put(b, str(i), 0, 200, 2) for i in range(7)]
+    assert b._take_ordered(False) == items[:6]
+    assert b._take_ordered(False) == items[6:]

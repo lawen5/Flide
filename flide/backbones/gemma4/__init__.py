@@ -30,7 +30,8 @@ from transformers import AttentionInterface
 from ... import lora
 from ...formats.base import FINAL
 from ...kernels import attention as attn_kernel
-from ..pack import PackedBatch
+from ..pack import PACKED_INPUT_BYTES, PackedBatch
+from ...runtime.memory.workspace import with_workspace
 from ..base import Backbone, stamp_eps
 from ..load import holds_vision, read_whole
 from .meta import _Meta, vision_runs, window_ranges
@@ -38,6 +39,7 @@ from .fused import DENSE_KEYS, FusedDecoder
 from .. import quant
 from ..quant import Slot
 from ...states import KVArena
+from ...runtime.memory.spec import AttentionSpec, MemorySpec
 
 IMPL = "flide"
 # the decoder projections `--quantize fp8` reads straight into float8 (the towers' own layers are not under model.layers)
@@ -112,6 +114,7 @@ def _register() -> None:
 
 
 class Gemma4(Backbone):
+    runtime_workspace = True
     model_types = ("gemma4", "gemma4_text", "gemma4_unified", "gemma4_unified_text")
     block_attention = True
     prefix_attention = True   # Plan.attention "prefix": the prefix both ways in the global layers, branches one way
@@ -480,24 +483,26 @@ class Gemma4(Backbone):
         w = int(self.config.sliding_window or 0)
         return {"full": mark, "sliding": mark - max(0, mark - w)}
 
-    def kv_arena(self, nbytes: int):
-        """The session cache's store (states.KVArena) in `nbytes`: every layer that keeps keys and values of
-        its own, as a row of its kind, the bytes split so a state saved at twice the window fills both pools alike."""
-        layers = {}
+    def memory_spec(self, mark_dtype="fp32"):
+        layers = []
+        width = 0
         for i, layer in enumerate(self.lm.layers):
             a = layer.self_attn
+            q = a.q_proj.out_features if hasattr(a, "q_proj") else self.config.num_attention_heads * a.head_dim
             if a.is_kv_shared_layer:
+                width = max(width, q)
                 continue
-            shape = (self.config.num_attention_heads // a.num_key_value_groups, a.head_dim)
-            layers[i] = ("sliding" if a.is_sliding else "full", shape, shape)
-        elem = torch.empty(0, dtype=self.dtype).element_size()
-        row = {}
-        for kind, ks, vs in layers.values():
-            row[kind] = row.get(kind, 0) + 2 * ks[0] * ks[1] * elem
-        need = self.session_rows(2 * max(1, int(self.config.sliding_window or 0)))
-        size = {k: need[k] * row[k] for k in row}
-        total = sum(size.values())
-        return KVArena(layers, nbytes, self.device, self.dtype, {k: s / total for k, s in size.items()})
+            heads = (a.k_proj.out_features // a.head_dim if hasattr(a, "k_proj")
+                     else self.config.num_attention_heads // a.num_key_value_groups)
+            width = max(width, q + 2 * heads * a.head_dim)
+            shape = (heads, a.head_dim)
+            window = int(self.config.sliding_window or 0) if a.is_sliding else None
+            layers.append(AttentionSpec(i, shape, window))
+        return MemorySpec(self.dtype, tuple(layers),
+                          workspace=((PACKED_INPUT_BYTES + width * self.dtype.itemsize, 0, 0),), packed_inputs=True)
+
+    def kv_arena(self, nbytes: int):
+        return KVArena.from_spec(self.memory_spec(), nbytes, self.device)
 
     def request_graphs(self):
         """CUDA graphs for one request at a time (graphs.py), built on first use; None without CUDA graphs."""
@@ -514,6 +519,7 @@ class Gemma4(Backbone):
         return lora.output_head(self.model.get_output_embeddings())
 
     @torch.inference_mode()
+    @with_workspace
     def forward(self, b: PackedBatch, pad_to: int | None = None) -> dict:
         if b.vision and self.vlm is None:
             raise ValueError("this checkpoint was loaded without its vision tower")
@@ -531,7 +537,8 @@ class Gemma4(Backbone):
             top = self.num_layers if FINAL in b.reads else max(ints, default=0)
             rows = (b.reads[FINAL] if not ints and FINAL in b.reads and masks["full_attention"].ctx is None
                     else None)
-            h, res = dec(emb, llm, b.positions, masks, top=top, reads={k: b.reads[k] for k in ints}, rows=rows)
+            h, res = dec(emb, llm, b.positions, masks, top=top, reads={k: b.reads[k] for k in ints}, rows=rows,
+                         workspace=getattr(self, "layer_workspace", None))
             if FINAL in b.reads:
                 res[FINAL] = dec.final(h if rows is not None else h[b.reads[FINAL]])
             return res

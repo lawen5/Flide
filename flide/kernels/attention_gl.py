@@ -70,10 +70,46 @@ def _block(acc, m_i, l_i, q_smem, q_reg, k_smem, v_smem, qlo, qhi, start, hi, sc
 
 
 @gluon.jit
+def _page_offsets(TABLE, META, rel, mask, row_stride, PAGE: gl.constexpr, SPANS: gl.constexpr,
+                  PAGE_STRIDE: gl.constexpr):
+    # Each query tile belongs to one job. Its header contains an absolute
+    # page offset and (logical start, live stream start) pairs in order.
+    cached = mask
+    if SPANS:
+        cached = mask & (rel < gl.load(META + 1))
+    page = gl.load(TABLE + rel // PAGE, mask=cached, other=0)
+    # Nonnegative addresses are element offsets in a layer's K/V plane.
+    # Negative addresses encode live token rows, which have their own stride.
+    row = page.to(gl.int64) * PAGE_STRIDE + (rel % PAGE) * row_stride
+    for i in gl.static_range(SPANS):
+        start = gl.load(META + 1 + 2 * i)
+        off = gl.load(META + 2 + 2 * i)
+        row = gl.where(rel >= start, -1 - off.to(gl.int64) - (rel - start), row)
+    return row
+
+
+@gluon.jit
+def _addresses(K, V, offs, hi, hk, sk_t, sk_h, sv_t, sv_h, TABLE, LK, LV, lkt, lkh, lvt, lvh, PAGE: gl.constexpr,
+               META, origin, SPANS: gl.constexpr, PAGE_STRIDE: gl.constexpr):
+    if TABLE is None:
+        return K + offs * sk_t + hk * sk_h, V + offs * sv_t + hk * sv_h
+    else:
+        r = _page_offsets(TABLE, META, offs - origin, offs < hi, sk_t, PAGE, SPANS, PAGE_STRIDE)
+        if not SPANS:
+            return K + r + hk * sk_h, V + r + hk * sv_h
+        k = gl.where(r >= 0, K + r + hk * sk_h, LK + (-1 - r) * lkt + hk * lkh)
+        v = gl.where(r >= 0, V + r + hk * sv_h, LV + (-1 - r) * lvt + hk * lvh)
+        # Both sources start each head on a 16-byte boundary. Selection loses this hint.
+        return gl.multiple_of(k, 8), gl.multiple_of(v, 8)
+
+
+@gluon.jit
 def _source(acc, m_i, l_i, q_smem, q_reg, k_bufs, v_bufs, K, V, lo, hi, hk, sk_t, sk_h, sv_t, sv_h, qlo, qhi,
             scale_log2, MMA: gl.constexpr, LHS: gl.constexpr, RHS: gl.constexpr, LOAD: gl.constexpr,
             BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, D: gl.constexpr, DK: gl.constexpr, Q_SMEM: gl.constexpr,
-            MASKED: gl.constexpr, NCH: gl.constexpr):
+            MASKED: gl.constexpr, NCH: gl.constexpr, TABLE=None, LK=None, LV=None,
+            lkt=0, lkh=0, lvt=0, lvh=0, PAGE: gl.constexpr=1,
+            META=None, origin=0, SPANS: gl.constexpr=0, PAGE_STRIDE: gl.constexpr=0):
     """Key blocks [lo, hi) of one source, each copied into shared memory one block ahead of its products."""
     rows = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, LOAD))
     cols = gl.arange(0, D, layout=gl.SliceLayout(0, LOAD))
@@ -81,18 +117,20 @@ def _source(acc, m_i, l_i, q_smem, q_reg, k_bufs, v_bufs, K, V, lo, hi, hk, sk_t
     if n > 0:
         offs = lo + rows
         m = (offs < hi)[:, None]
-        cp.async_copy_global_to_shared(k_bufs.index(0), K + offs[:, None] * sk_t + hk * sk_h + cols[None, :], mask=m)
-        cp.async_copy_global_to_shared(v_bufs.index(0), V + offs[:, None] * sv_t + hk * sv_h + cols[None, :], mask=m)
+        kp, vp = _addresses(K, V, offs, hi, hk, sk_t, sk_h, sv_t, sv_h, TABLE, LK, LV, lkt, lkh, lvt, lvh, PAGE, META, origin, SPANS, PAGE_STRIDE)
+        cp.async_copy_global_to_shared(k_bufs.index(0), kp[:, None] + cols[None, :], mask=m)
+        cp.async_copy_global_to_shared(v_bufs.index(0), vp[:, None] + cols[None, :], mask=m)
         cp.commit_group()
     for i in range(n):
         start = lo + i * BLOCK_N
         if i + 1 < n:   # the next block on its way while this one is used
             offs = start + BLOCK_N + rows
             m = (offs < hi)[:, None]
+            kp, vp = _addresses(K, V, offs, hi, hk, sk_t, sk_h, sv_t, sv_h, TABLE, LK, LV, lkt, lkh, lvt, lvh, PAGE, META, origin, SPANS, PAGE_STRIDE)
             nxt = (i + 1) % 2
-            cp.async_copy_global_to_shared(k_bufs.index(nxt), K + offs[:, None] * sk_t + hk * sk_h + cols[None, :],
+            cp.async_copy_global_to_shared(k_bufs.index(nxt), kp[:, None] + cols[None, :],
                                            mask=m)
-            cp.async_copy_global_to_shared(v_bufs.index(nxt), V + offs[:, None] * sv_t + hk * sv_h + cols[None, :],
+            cp.async_copy_global_to_shared(v_bufs.index(nxt), vp[:, None] + cols[None, :],
                                            mask=m)
             cp.commit_group()
             cp.wait_group(1)
@@ -108,7 +146,8 @@ def _source(acc, m_i, l_i, q_smem, q_reg, k_bufs, v_bufs, K, V, lo, hi, hk, sk_t
 def _attention_gl(Q, K1, V1, K2, V2, O, R, QR, sqr_t, sqr_c, scale_log2,
                   sq_t, sq_h, sk1_t, sk1_h, sv1_t, sv1_h, sk2_t, sk2_h, sv2_t, sv2_h, so_t, so_h,
                   G: gl.constexpr, D: gl.constexpr, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, DK: gl.constexpr,
-                  Q_SMEM: gl.constexpr, KW: gl.constexpr, NCH: gl.constexpr, NUM_WARPS: gl.constexpr):
+                  Q_SMEM: gl.constexpr, KW: gl.constexpr, NCH: gl.constexpr, NUM_WARPS: gl.constexpr,
+                  TABLE=None, PAGE: gl.constexpr=1, SPANS: gl.constexpr=0, QJ=None, PAGE_STRIDE: gl.constexpr=0):
     MMA: gl.constexpr = gl.NVMMADistributedLayout(version=[2, 0], warps_per_cta=[NUM_WARPS, 1], instr_shape=[16, 8])
     LHS: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=MMA, k_width=KW)
     RHS: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=MMA, k_width=KW)
@@ -149,6 +188,10 @@ def _attention_gl(Q, K1, V1, K2, V2, O, R, QR, sqr_t, sqr_c, scale_log2,
         else:
             acc = (gl.zeros([BLOCK_M, D // 4], gl.float32, MMA), gl.zeros([BLOCK_M, D // 4], gl.float32, MMA),
                    gl.zeros([BLOCK_M, D // 4], gl.float32, MMA), gl.zeros([BLOCK_M, D // 4], gl.float32, MMA))
+        pages, meta = None, None
+        if TABLE is not None:
+            meta = TABLE + gl.load(QJ + row_lo) * (1 + 2 * SPANS)
+            pages = TABLE + gl.load(meta)
         lo1 = gl.load(R + pid * 10 + 2)
         f01 = gl.load(R + pid * 10 + 3)
         f11 = gl.load(R + pid * 10 + 4)
@@ -159,13 +202,13 @@ def _attention_gl(Q, K1, V1, K2, V2, O, R, QR, sqr_t, sqr_c, scale_log2,
         hi2 = gl.load(R + pid * 10 + 9)
         acc, m_i, l_i = _source(acc, m_i, l_i, q_smem, q_reg, k_bufs, v_bufs, K1, V1, lo1, f01, hk, sk1_t,
                                 sk1_h, sv1_t, sv1_h, qlo1, qhi1, scale_log2, MMA, LHS, RHS, LOAD, BLOCK_M,
-                                BLOCK_N, D, DK, Q_SMEM, True, NCH)
+                                BLOCK_N, D, DK, Q_SMEM, True, NCH, pages, K2, V2, sk2_t, sk2_h, sv2_t, sv2_h, PAGE, meta, lo1, SPANS, PAGE_STRIDE)
         acc, m_i, l_i = _source(acc, m_i, l_i, q_smem, q_reg, k_bufs, v_bufs, K1, V1, f01, f11, hk, sk1_t,
                                 sk1_h, sv1_t, sv1_h, qlo1, qhi1, scale_log2, MMA, LHS, RHS, LOAD, BLOCK_M,
-                                BLOCK_N, D, DK, Q_SMEM, False, NCH)
+                                BLOCK_N, D, DK, Q_SMEM, False, NCH, pages, K2, V2, sk2_t, sk2_h, sv2_t, sv2_h, PAGE, meta, lo1, SPANS, PAGE_STRIDE)
         acc, m_i, l_i = _source(acc, m_i, l_i, q_smem, q_reg, k_bufs, v_bufs, K1, V1, f11, hi1, hk, sk1_t,
                                 sk1_h, sv1_t, sv1_h, qlo1, qhi1, scale_log2, MMA, LHS, RHS, LOAD, BLOCK_M,
-                                BLOCK_N, D, DK, Q_SMEM, True, NCH)
+                                BLOCK_N, D, DK, Q_SMEM, True, NCH, pages, K2, V2, sk2_t, sk2_h, sv2_t, sv2_h, PAGE, meta, lo1, SPANS, PAGE_STRIDE)
         acc, m_i, l_i = _source(acc, m_i, l_i, q_smem, q_reg, k_bufs, v_bufs, K2, V2, lo2, f02, hk, sk2_t,
                                 sk2_h, sv2_t, sv2_h, qlo2, qhi2, scale_log2, MMA, LHS, RHS, LOAD, BLOCK_M,
                                 BLOCK_N, D, DK, Q_SMEM, True, NCH)
@@ -183,21 +226,26 @@ def _attention_gl(Q, K1, V1, K2, V2, O, R, QR, sqr_t, sqr_c, scale_log2,
                      out.to(O.dtype.element_ty), mask=mq[:, None])
 
 
-def attention(q, k1, v1, k2, v2, ranges, qranges, scale: float, cfg: dict, out=None):
+def attention(q, k1, v1, k2, v2, ranges, qranges, scale: float, cfg: dict, out=None, block_table=None, cache_page=1, live_spans=0, jobs=None):
     """kernels/attention.attention for exact ranges (qranges int32 [4, Tq]) and the tile rows of cfg (BLOCK_M, 64); its
     own key block GL_BLOCK_N (32, dividing the tile's) and warps GL_WARPS (4), and optionally Q_SMEM (the query tile in
     shared memory), DK (the head dims read at a time from it), KW (the operands' elements per 32 bits) and NCH (the
     pieces the output is accumulated in). Returns (the compiled kernel, out)."""
+    page_stride = 0
+    if block_table is not None:
+        from .attention import _cache_page_stride
+        page_stride = _cache_page_stride(k1, v1, cache_page)
     Tq, H, D = q.shape
     if out is None:
         out = torch.empty(Tq, H, D, device=q.device, dtype=q.dtype)
     nw = cfg.get("GL_WARPS", 4)   # four warps of 16 rows: the tile's 64 rows
     return _attention_gl[(H, ranges.shape[0])](
         q, k1, v1, k2, v2, out, ranges, qranges, qranges.stride(1), qranges.stride(0), scale * 1.4426950408889634,
-        q.stride(0), q.stride(1), k1.stride(0), k1.stride(1), v1.stride(0), v1.stride(1),
+        q.stride(0), q.stride(1), k1.stride(-3), k1.stride(-2), v1.stride(-3), v1.stride(-2),
         k2.stride(0), k2.stride(1), v2.stride(0), v2.stride(1), out.stride(0), out.stride(1),
         G=H // k2.shape[1], D=D, BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg.get("GL_BLOCK_N", 32), DK=cfg.get("DK", 64),
         Q_SMEM=cfg.get("Q_SMEM", D > 128), KW=cfg.get("KW", 2), NCH=cfg.get("NCH", 1), NUM_WARPS=nw,
+        TABLE=block_table, PAGE=cache_page, SPANS=live_spans, PAGE_STRIDE=page_stride, QJ=jobs,
         num_warps=nw), out
 
 

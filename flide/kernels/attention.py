@@ -32,13 +32,49 @@ _NEG = tl.constexpr(-(2 ** 30))
 
 
 @triton.jit
+def _mapped_rows(pool, live, rows, mask, cols, head, hp, sl, hl, SPANS: tl.constexpr):
+    if not SPANS:
+        return tl.load(pool + rows[:, None] + head * hp + cols[None, :], mask=mask, other=0.)
+    # A negative address denotes a live projection in this forward.
+    cached = rows >= 0
+    x = tl.load(pool + rows[:, None] + head * hp + cols[None, :],
+                mask=mask & cached[:, None], other=0.)
+    y = tl.load(live + (-1 - rows[:, None]) * sl + head * hl + cols[None, :],
+                mask=mask & ~cached[:, None], other=0.)
+    return tl.where(cached[:, None], x, y)
+
+
+@triton.jit
+def _page_offsets(TABLE, META, rel, mask, row_stride, PAGE: tl.constexpr, SPANS: tl.constexpr,
+                  PAGE_STRIDE: tl.constexpr):
+    # Each query tile belongs to one job. Its header contains an absolute
+    # page offset and (logical start, live stream start) pairs in order.
+    cached = mask
+    if SPANS:
+        cached = mask & (rel < tl.load(META + 1))
+    page = tl.load(TABLE + rel // PAGE, mask=cached, other=0)
+    # Nonnegative addresses are element offsets in a layer's K/V plane.
+    # Negative addresses encode live token rows, which have their own stride.
+    row = page.to(tl.int64) * PAGE_STRIDE + (rel % PAGE) * row_stride
+    for i in tl.static_range(SPANS):
+        start = tl.load(META + 1 + 2 * i)
+        off = tl.load(META + 2 + 2 * i)
+        row = tl.where(rel >= start, -1 - off.to(tl.int64) - (rel - start), row)
+    return row
+
+
+@triton.jit
 def _attend_full(acc, m_i, l_i, q, K, V, lo, hi, hk, sk_t, sk_h, sv_t, sv_h, scale_log2, offs_d, offs_v,
-                 D: tl.constexpr, BLOCK_N: tl.constexpr, PAD_D: tl.constexpr):
+                 D: tl.constexpr, BLOCK_N: tl.constexpr, PAD_D: tl.constexpr, TABLE=None, LK=None, LV=None,
+                 lkt=0, lkh=0, lvt=0, lvh=0, PAGE: tl.constexpr=1, META=None, origin=0, SPANS: tl.constexpr=0, PAGE_STRIDE: tl.constexpr=0):
     """Key blocks every query of the tile sees whole: no metadata, no mask (the same arithmetic as the masked loop
     on visible keys)."""
     for start in range(lo, hi, BLOCK_N):
         offs_n = start + tl.arange(0, BLOCK_N)
-        if PAD_D:
+        if TABLE is not None:
+            physical = _page_offsets(TABLE, META, offs_n - origin, offs_n < hi, sk_t, PAGE, SPANS, PAGE_STRIDE)
+            k = _mapped_rows(K, LK, physical, offs_d[None, :] < D, offs_d, hk, sk_h, lkt, lkh, SPANS)
+        elif PAD_D:
             k = tl.load(K + offs_n[:, None] * sk_t + hk * sk_h + offs_d[None, :], mask=offs_d[None, :] < D, other=0.0)
         else:
             k = tl.load(K + offs_n[:, None] * sk_t + hk * sk_h + offs_d[None, :])
@@ -47,7 +83,9 @@ def _attend_full(acc, m_i, l_i, q, K, V, lo, hi, hk, sk_t, sk_h, sv_t, sv_h, sca
         p = tl.exp2(s - m_new[:, None])
         alpha = tl.exp2(m_i - m_new)
         l_i = l_i * alpha + tl.sum(p, 1)
-        if PAD_D:
+        if TABLE is not None:
+            v = _mapped_rows(V, LV, physical, offs_v[None, :] < D, offs_v, hk, sv_h, lvt, lvh, SPANS)
+        elif PAD_D:
             v = tl.load(V + offs_n[:, None] * sv_t + hk * sv_h + offs_v[None, :], mask=offs_v[None, :] < D, other=0.0)
         else:
             v = tl.load(V + offs_n[:, None] * sv_t + hk * sv_h + offs_v[None, :])
@@ -59,7 +97,9 @@ def _attend_full(acc, m_i, l_i, q, K, V, lo, hi, hk, sk_t, sk_h, sv_t, sv_h, sca
 @triton.jit
 def _attend_source(acc, m_i, l_i, q, qj, qb, qp, qx, qlo, qhi, K, V, KJ, KB, KP, KX, lo, hi, hk, sk_t, sk_h, sv_t,
                    sv_h, scale_log2, window, offs_d, offs_v, D: tl.constexpr, BLOCK_N: tl.constexpr,
-                   WINDOW: tl.constexpr, BLOCKS: tl.constexpr, PAD_D: tl.constexpr, EXACT: tl.constexpr):
+                   WINDOW: tl.constexpr, BLOCKS: tl.constexpr, PAD_D: tl.constexpr, EXACT: tl.constexpr,
+                   TABLE=None, LK=None, LV=None, lkt=0, lkh=0, lvt=0, lvh=0, PAGE: tl.constexpr=1,
+                   META=None, origin=0, SPANS: tl.constexpr=0, PAGE_STRIDE: tl.constexpr=0):
     """Key blocks seen in part. EXACT: each query's own range [qlo, qhi) holds exactly the keys it sees (block_ranges
     with exact=True), so the range is the mask and no key metadata is read."""
     for start in range(lo, hi, BLOCK_N):
@@ -69,7 +109,11 @@ def _attend_source(acc, m_i, l_i, q, qj, qb, qp, qx, qlo, qhi, K, V, KJ, KB, KP,
             mkd = mk[:, None] & (offs_d[None, :] < D)
         else:
             mkd = mk[:, None]
-        k = tl.load(K + offs_n[:, None] * sk_t + hk * sk_h + offs_d[None, :], mask=mkd, other=0.0)
+        if TABLE is not None:
+            physical = _page_offsets(TABLE, META, offs_n - origin, mk, sk_t, PAGE, SPANS, PAGE_STRIDE)
+            k = _mapped_rows(K, LK, physical, mkd, offs_d, hk, sk_h, lkt, lkh, SPANS)
+        else:
+            k = tl.load(K + offs_n[:, None] * sk_t + hk * sk_h + offs_d[None, :], mask=mkd, other=0.0)
         s = tl.dot(q, tl.trans(k)) * scale_log2
         if EXACT:
             vis = (offs_n[None, :] >= qlo[:, None]) & (offs_n[None, :] < qhi[:, None])
@@ -95,7 +139,10 @@ def _attend_source(acc, m_i, l_i, q, qj, qb, qp, qx, qlo, qhi, K, V, KJ, KB, KP,
             mkv = mk[:, None] & (offs_v[None, :] < D)
         else:
             mkv = mk[:, None]
-        v = tl.load(V + offs_n[:, None] * sv_t + hk * sv_h + offs_v[None, :], mask=mkv, other=0.0)
+        if TABLE is not None:
+            v = _mapped_rows(V, LV, physical, mkv, offs_v, hk, sv_h, lvt, lvh, SPANS)
+        else:
+            v = tl.load(V + offs_n[:, None] * sv_t + hk * sv_h + offs_v[None, :], mask=mkv, other=0.0)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
     return acc, m_i, l_i
@@ -106,7 +153,8 @@ def _attention_fwd(Q, K1, V1, K2, V2, O, QJ, QB, QP, QX, K1J, K1B, K1P, K1X, K2J
                    scale_log2, Tq, window,
                    sq_t, sq_h, sk1_t, sk1_h, sv1_t, sv1_h, sk2_t, sk2_h, sv2_t, sv2_h, so_t, so_h,
                    G: tl.constexpr, D: tl.constexpr, DP: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                   COVERED, HAS_COVERAGE: tl.constexpr, WINDOW: tl.constexpr, BLOCKS: tl.constexpr, EXACT: tl.constexpr, SPLIT: tl.constexpr):
+                   COVERED, HAS_COVERAGE: tl.constexpr, WINDOW: tl.constexpr, BLOCKS: tl.constexpr,
+                   EXACT: tl.constexpr, SPLIT: tl.constexpr, TABLE=None, PAGE: tl.constexpr=1, SPANS: tl.constexpr=0, PAGE_STRIDE: tl.constexpr=0):
     # the grid runs every head of the last query block first: under a causal mask later blocks see more keys, and the
     # longest blocks going first leave no long block running alone at the end
     # SPLIT > 1: each program writes 1 / SPLIT of the value dims (scores over the whole head, once per part)
@@ -149,6 +197,10 @@ def _attention_fwd(Q, K1, V1, K2, V2, O, QJ, QB, QP, QX, K1J, K1B, K1P, K1X, K2J
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc = tl.zeros([BLOCK_M, DP // SPLIT], tl.float32)
     # per source: masked [lo, f0), whole [f0, f1), masked [f1, hi)
+    pages, meta = None, None
+    if TABLE is not None:
+        meta = TABLE + tl.load(QJ + row_lo) * (1 + 2 * SPANS)
+        pages = TABLE + tl.load(meta)
     lo1 = tl.load(R + pid * 10 + 2)
     f01 = tl.load(R + pid * 10 + 3)
     f11 = tl.load(R + pid * 10 + 4)
@@ -159,12 +211,12 @@ def _attention_fwd(Q, K1, V1, K2, V2, O, QJ, QB, QP, QX, K1J, K1B, K1P, K1X, K2J
     hi2 = tl.load(R + pid * 10 + 9)
     acc, m_i, l_i = _attend_source(acc, m_i, l_i, q, qj, qb, qp, qx, qlo1, qhi1, K1, V1, K1J, K1B, K1P, K1X, lo1, f01,
                                    hk, sk1_t, sk1_h, sv1_t, sv1_h, scale_log2, window, offs_d, offs_v, D, BLOCK_N,
-                                   WINDOW, BLOCKS, DP != D, EXACT)
+                                   WINDOW, BLOCKS, DP != D, EXACT, pages, K2, V2, sk2_t, sk2_h, sv2_t, sv2_h, PAGE, meta, lo1, SPANS, PAGE_STRIDE)
     acc, m_i, l_i = _attend_full(acc, m_i, l_i, q, K1, V1, f01, f11, hk, sk1_t, sk1_h, sv1_t, sv1_h, scale_log2, offs_d,
-                                 offs_v, D, BLOCK_N, DP != D)
+                                 offs_v, D, BLOCK_N, DP != D, pages, K2, V2, sk2_t, sk2_h, sv2_t, sv2_h, PAGE, meta, lo1, SPANS, PAGE_STRIDE)
     acc, m_i, l_i = _attend_source(acc, m_i, l_i, q, qj, qb, qp, qx, qlo1, qhi1, K1, V1, K1J, K1B, K1P, K1X, f11, hi1,
                                    hk, sk1_t, sk1_h, sv1_t, sv1_h, scale_log2, window, offs_d, offs_v, D, BLOCK_N,
-                                   WINDOW, BLOCKS, DP != D, EXACT)
+                                   WINDOW, BLOCKS, DP != D, EXACT, pages, K2, V2, sk2_t, sk2_h, sv2_t, sv2_h, PAGE, meta, lo1, SPANS, PAGE_STRIDE)
     acc, m_i, l_i = _attend_source(acc, m_i, l_i, q, qj, qb, qp, qx, qlo2, qhi2, K2, V2, K2J, K2B, K2P, K2X, lo2, f02,
                                    hk, sk2_t, sk2_h, sv2_t, sv2_h, scale_log2, window, offs_d, offs_v, D, BLOCK_N,
                                    WINDOW, BLOCKS, DP != D, EXACT)
@@ -426,16 +478,27 @@ from ..ranges import runs  # noqa: E402,F401  (host side, Triton-free; the backb
 _AMD_NO_RUNS = gpu.AMD and tuple(int(x) for x in triton.__version__.split(".")[:2]) >= (3, 9)
 
 
+def _cache_page_stride(k, v, page):
+    """Distance in elements between two physical pages of this layer."""
+    if (k.ndim not in (3, 4) or k.shape != v.shape or k.stride() != v.stride()
+            or k.stride(-1) != 1 or (k.ndim == 4 and k.shape[1] != page)):
+        raise ValueError("paged K and V must have matching layouts and page sizes")
+    return k.stride(0) if k.ndim == 4 else page * k.stride(0)
+
+
 def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float, window: int = 0,
-              cfg: dict | None = None, out=None, qranges=None, backend_metadata=None):
+              cfg: dict | None = None, out=None, qranges=None, backend_metadata=None, block_table=None, cache_page=1, live_spans=0):
     """q [Tq, H, D]; k*, v* [T*, Hkv, D] (last dim contiguous); *_meta = (job, branch, position[, block]) int32 [T*]
-    (blocks on all three or none); ranges from `block_ranges` with cfg["BLOCK_M"] (one program per tile and head).
+    (blocks on all three or none). Paged K1/V1 also accept [blocks, page, Hkv, D].
+    Ranges come from `block_ranges` with cfg["BLOCK_M"] (one program per tile and head).
     `qranges`: the per-query ranges `ranges` came from with exact=True, int32 [4, Tq] (rows lo1, hi1, lo2, hi2, any
     strides); they then mask the partly seen key blocks, and the key metadata is not read.
     Returns [Tq, H, D] in q's dtype."""
     from .attention_backends import optimized_attention
 
-    optimized = optimized_attention(q, k1, v1, k2, v2, scale, window, backend_metadata)
+    if block_table is not None and (qranges is None or block_table.dtype != torch.int32 or cache_page <= 0):
+        raise ValueError("paged attention requires exact job ranges, an int32 block table and positive page size")
+    optimized = None if block_table is not None else optimized_attention(q, k1, v1, k2, v2, scale, window, backend_metadata)
     if optimized is not None:
         if out is not None:
             out.copy_(optimized)
@@ -452,6 +515,9 @@ def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float,
     if covered is None and cfg.get("GLUON") and qranges is not None and not window and len(q_meta) == 3:   # exact ranges (attention_gl)
         from . import attention_gl, attention_gl120
 
+        if block_table is not None:
+            return attention_gl.attention(q, k1, v1, k2, v2, ranges, qranges, scale, cfg, out, block_table,
+                                          cache_page, live_spans, q_meta[0])[1]
         kernel = attention_gl120 if cfg.get("GL120") else attention_gl
         return kernel.attention(q, k1, v1, k2, v2, ranges, qranges, scale, cfg, out)[1]
     split = cfg.get("SPLIT", 1)
@@ -472,14 +538,15 @@ def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float,
         sqr_t, sqr_c = qranges.stride(1), qranges.stride(0)
     else:
         sqr_t = sqr_c = 0
+    page_stride = _cache_page_stride(k1, v1, cache_page) if block_table is not None else 0
     _attention_fwd[grid](
         q, k1, v1, k2, v2, out, *q_meta[:3], x(q_meta), *k1_meta[:3], x(k1_meta), *k2_meta[:3], x(k2_meta), ranges,
         qranges if qranges is not None else ranges, sqr_t, sqr_c, scale * 1.4426950408889634, Tq, window,
-        q.stride(0), q.stride(1), k1.stride(0), k1.stride(1), v1.stride(0), v1.stride(1),
+        q.stride(0), q.stride(1), k1.stride(-3), k1.stride(-2), v1.stride(-3), v1.stride(-2),
         k2.stride(0), k2.stride(1), v2.stride(0), v2.stride(1), out.stride(0), out.stride(1),
         G=G, D=D, DP=triton.next_power_of_2(D), BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], WINDOW=window > 0,
         BLOCKS=blocks, EXACT=qranges is not None, SPLIT=split,
-        COVERED=covered, HAS_COVERAGE=covered is not None,
+        COVERED=covered, HAS_COVERAGE=covered is not None, TABLE=block_table, PAGE=cache_page, SPANS=live_spans, PAGE_STRIDE=page_stride,
         num_warps=cfg["num_warps"], num_stages=cfg["num_stages"], **gpu.SAME_BITS,
         **({"waves_per_eu": cfg["waves_per_eu"]} if "waves_per_eu" in cfg else {}))
     return out

@@ -5,6 +5,19 @@ from collections.abc import Iterable, KeysView
 from typing import Protocol
 
 
+class ManagedPrefix:
+    """Cache-owned binding. Its index controls eviction and may read through a producer fence.
+
+    Hooks run under the allocator lock, before changing the cache reference count.
+    """
+
+    def validate_binding(self, manager, lease, ids):
+        raise NotImplementedError
+
+    def update_cache_refs(self, *, removing):
+        raise NotImplementedError
+
+
 class PrefixPolicy(Protocol):
     """Called under the manager lock. Candidate enumeration must be side-effect free."""
 

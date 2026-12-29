@@ -4,6 +4,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+class WorkspaceCapacityError(RuntimeError):
+    """A shared workspace cannot fit this forward."""
+
+
 def _count(n: int) -> None:
     if type(n) is not int or not 0 <= n <= 2**31 - 1:
         raise ValueError("resource counts must be nonnegative signed int32 values")
@@ -42,10 +46,18 @@ class MemoryBudget:
     kv_pages: PoolSpec = PoolSpec(0, 0)
     state_slots: PoolSpec = PoolSpec(0, 0)
     workspace_blocks: PoolSpec = PoolSpec(0, 0)
+    # Attention-only graphs need a separate contiguous row space per attention kind.
+    page_groups: tuple[tuple[str, PoolSpec], ...] = ()
+    # Fixed workspace tail, independent of the ID-addressable pools.
+    accumulator_bytes: int = 0
 
     def __post_init__(self):
         if type(self.total_bytes) is not int or self.total_bytes < 0:
             raise ValueError("total_bytes must be a nonnegative integer")
+        if type(self.accumulator_bytes) is not int or self.accumulator_bytes < 0:
+            raise ValueError("accumulator_bytes must be a nonnegative integer")
+        if len(dict(self.page_groups)) != len(self.page_groups):
+            raise ValueError("duplicate KV page group")
         if self.planned_bytes > self.total_bytes:
             raise ValueError(f"layout needs {self.planned_bytes} bytes, budget is {self.total_bytes}")
 
@@ -56,23 +68,23 @@ class MemoryBudget:
     @property
     def planned_bytes(self):
         dump = self.kv_pages.unit_bytes if self.kv_pages.capacity else 0
-        return dump + sum(p.capacity * p.unit_bytes for p in self.pools)
+        dump += sum((p.capacity + 1) * p.unit_bytes for _, p in self.page_groups)
+        return dump + self.accumulator_bytes + sum(p.capacity * p.unit_bytes for p in self.pools)
 
     @classmethod
     def for_qwen35(cls, backbone, total_bytes: int, *, state_slots: int,
                    workspace_blocks: int = 0, block_bytes: int = 0):
-        """Budget FP32 GDN and native conv checkpoints first, then fit 64-token KV pages."""
+        """Compatibility for callers of the original separate-pool budget API."""
+        return cls.for_spec(backbone.memory_spec(), total_bytes, state_slots=state_slots,
+                            workspace_blocks=workspace_blocks, block_bytes=block_bytes)
+
+    @classmethod
+    def for_spec(cls, spec, total_bytes: int, *, state_slots: int,
+                 workspace_blocks: int = 0, block_bytes: int = 0):
+        """Budget recurrent checkpoints first, then fit KV pages and a dump page."""
         from ...states import PAGE
 
-        elem = backbone.dtype.itemsize
-        slot_bytes = row_bytes = 0
-        for i, layer in enumerate(backbone.layers):
-            if backbone.layer_types[i] == "linear_attention":
-                m = layer.linear_attn
-                slot_bytes += 4 * m.num_v_heads * m.head_k_dim * m.head_v_dim
-                slot_bytes += elem * (2 * m.key_dim + m.value_dim) * m.conv1d.weight.shape[-1]
-            else:
-                row_bytes += 2 * elem * backbone._w[i]["heads"][1] * layer.self_attn.head_dim
+        slot_bytes, row_bytes = spec.slot_bytes, spec.row_bytes
         states = PoolSpec(state_slots, slot_bytes)
         workspace = PoolSpec(workspace_blocks, block_bytes)
         remaining = total_bytes - state_slots * slot_bytes - workspace_blocks * block_bytes

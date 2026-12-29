@@ -14,11 +14,13 @@ from ...formats.base import FINAL
 from ...kernels import attention, gpu
 from ...kernels import pointwise as pw
 from ...kernels.fp8 import mm, swiglu_mm
-from ..pack import PackedBatch
+from ..pack import PACKED_INPUT_BYTES, PackedBatch
+from ...runtime.memory.workspace import with_workspace
 from ..base import Backbone, norm_eps, stamp_eps
 from ..load import blank, build, load_into, read_whole, share_into
 from .ops import ArenaContext, rotary
 from ...states import ArenaRows, KVArena
+from ...runtime.memory.spec import AttentionSpec, MemorySpec
 from ..parallel import RowParallel
 from .. import quant
 from ..quant import Slot
@@ -124,6 +126,7 @@ class Qwen2(Backbone):
     block_attention = True
     prefix_attention = True
     session_states = True
+    runtime_workspace = True
 
     key_map = None   # checkpoint names to module names (load.load_into)
     vllm_weights = True   # load(vllm_weights=DIR) builds the model over a vLLM process's weights (serve --vllm-kv)
@@ -249,7 +252,7 @@ class Qwen2(Backbone):
         stamp_eps(self.lm, self.config.rms_norm_eps)
         fixed_rope = self.lm.rotary_emb.rope_type in ("default", "linear", "yarn")
         self.cuda_graphs = cuda_graphs and fixed_rope
-        self.session_states = fixed_rope and not tensor_parallel
+        self.session_states = fixed_rope
         self._graphs = None
         first = self.lm.layers[0].self_attn
         self.head_dim = first.head_dim
@@ -348,10 +351,16 @@ class Qwen2(Backbone):
     def session_rows(self, mark: int) -> dict:
         return {"full": mark}
 
+    def memory_spec(self, mark_dtype="fp32"):
+        widths = getattr(self, "qkv_widths", None)
+        heads = widths[1] // self.head_dim if widths else self.config.num_key_value_heads
+        row = (heads, self.head_dim)
+        width = sum(widths) if widths else (getattr(self.config, "num_attention_heads", heads) + 2 * heads) * self.head_dim
+        return MemorySpec(self.dtype, tuple(AttentionSpec(i, row) for i in range(self.num_layers)),
+                          workspace=((PACKED_INPUT_BYTES + width * self.dtype.itemsize, 0, 0),), packed_inputs=True)
+
     def kv_arena(self, nbytes: int):
-        row = (self.config.num_key_value_heads, self.head_dim)
-        layers = {i: ("full", row, row) for i in range(self.num_layers)}
-        return KVArena(layers, nbytes, self.device, self.dtype, {"full": 1.0})
+        return KVArena.from_spec(self.memory_spec(), nbytes, self.device)
 
     def output_head(self):
         head = self.model.get_output_embeddings()
@@ -364,15 +373,17 @@ class Qwen2(Backbone):
         return attention.block_ranges(*ranges, cfg["BLOCK_M"], cfg["BLOCK_N"], exact=True, groups=groups)
 
     @torch.inference_mode()
+    @with_workspace
     def forward(self, batch: PackedBatch, pad_to: int | None = None) -> dict:
         if batch.vision or batch.pos3 is not None or batch.set_ranges is not None:
             raise ValueError(f"{self.config.model_type}: expected a text-only batch with standard positions")
         hidden = batch.embeds if batch.embeds is not None else self.lm.embed_tokens(batch.input_ids)
         meta = (batch.job.int(), batch.branch.int(), batch.positions.int())
         ctx = _arena_context(batch) if batch.ctx is not None else None
-        return self.decode(hidden, batch.positions, meta, batch.key_ranges.T, batch.attn_runs, batch.reads, ctx)
+        return self.decode(hidden, batch.positions, meta, batch.key_ranges.T, batch.attn_runs, batch.reads, ctx,
+                           workspace=getattr(self, "layer_workspace", None))
 
-    def decode(self, hidden, positions, meta, ranges, groups, reads, ctx=None):
+    def decode(self, hidden, positions, meta, ranges, groups, reads, ctx=None, *, workspace=None):
         ints = [layer for layer in reads if layer is not FINAL]
         if any(layer < 0 or layer > self.num_layers for layer in ints):
             raise ValueError(f"{self.config.model_type}: read layer must be between 0 and {self.num_layers}, or FINAL")
@@ -408,7 +419,9 @@ class Qwen2(Backbone):
                 q_ranges, q_tiles, q_meta = read_ranges, read_tiles, read_meta
                 hidden = hidden[final_rows]
             else:
-                qk, v = _project(x, qkv, bias).split((q_width + k_width, v_width), dim=-1)
+                project = (workspace.projection if workspace is not None and isinstance(qkv, torch.Tensor)
+                           else _project)
+                qk, v = project(x, qkv, bias).split((q_width + k_width, v_width), dim=-1)
                 rotated = rotary(qk.unflatten(-1, (q_heads + k_heads, self.head_dim)), cos, sin, q_norm, k_norm, q_heads)
                 q, k = rotated.split((q_heads, k_heads), dim=1)
                 q_ranges, q_tiles, q_meta = ranges, tiles, meta

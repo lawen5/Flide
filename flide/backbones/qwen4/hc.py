@@ -146,11 +146,11 @@ def _gdn_out_kernel(O, Z, W, OUT, T, DV, so_t, so_h, sz_t, sout_t, eps, BT: tl.c
     tl.store(OUT + t[:, None] * sout_t + h * DV + cols[None, :], (y * _sigmoid(z)).to(OUT.dtype.element_ty), mask=m)
 
 
-def gdn_out_sigmoid(o: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+def gdn_out_sigmoid(o: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float, *, scratch=torch) -> torch.Tensor:
     """Gated DeltaNet's output o [T, heads, dv] RMS-normed over dv (rounded), times the weight (rounded), times the
     float32 sigmoid of the gate z [T, heads * dv] (row-strided), as decoder.Qwen4._gdn_out's torch steps: [T, heads * dv]."""
     T, H, DV = o.shape
-    out = torch.empty(T, H * DV, device=o.device, dtype=o.dtype)
+    out = scratch.empty(T, H * DV, device=o.device, dtype=o.dtype)
     if T:
         BT = max(1, 2048 // triton.next_power_of_2(DV))
         _gdn_out_kernel[(triton.cdiv(T, BT), H)](o, z, w, out, T, DV, o.stride(0), o.stride(1), z.stride(0),

@@ -69,9 +69,46 @@ class TPBackbone(_Mirror):
         super().__init__(local, "bb", (), link)
         object.__setattr__(self, "_graphs", None)
 
+    def _memory(self, command, *args, local=None):
+        """Drain every acknowledgement, even when a rank failed to allocate."""
+        with self._link.lock:
+            self._link.send("memory", command, args, {})
+            try:
+                result = local() if local else None
+            finally:
+                replies = [conn.recv() for conn in self._link.conns]
+            for rank, (status, detail) in enumerate(replies, 1):
+                if status != "ok":
+                    raise RuntimeError(f"rank {rank} failed during pool {command}: {detail}")
+            return result, [value for _, value in replies]
+
+    def check_layout(self, spec):
+        _, layouts = self._memory("layout", spec.mark_dtype)
+        if any(other != spec for other in layouts):
+            raise ValueError("tensor parallel shards require matching cache and workspace layouts")
+
+    def profile_shards(self, spec, tokens, limit):
+        from .memory.capacity import profile_batch
+        return self._memory("profile", spec, tokens, limit,
+                            local=lambda: profile_batch(self._local, spec, tokens, limit))
+
+    def install_shards(self, spec, budget, install):
+        previous = getattr(self._local, "layer_workspace", None)
+        try:
+            self._memory("install", spec, budget)
+            install(budget)
+        except BaseException:
+            self._local.layer_workspace = previous
+            self._memory("drop")
+            raise
+
     def forward(self, b, pad_to=None):
         with self._link.lock:
-            self._link.send("bb", "forward", (b.jobs,), {"pad_to": pad_to})
+            if getattr(getattr(self._local, "layer_workspace", None), "pool", None) is not None:
+                from .memory.tp import ShardBatch
+                self._link.send("bb", "shard_forward", (ShardBatch.encode(b),), {"pad_to": pad_to})
+            else:
+                self._link.send("bb", "forward", (b.jobs,), {"pad_to": pad_to})
             return self._local.forward(b, pad_to=pad_to)
 
     def request_graphs(self):
@@ -164,7 +201,17 @@ def _worker(rank, size, port, model_type, model_dir, device, dtype, options, bat
                 break
             target, name, args, kwargs = msg
             try:
-                if target == "bb" and name == "forward":
+                if target == "memory":
+                    from .memory.tp import worker_memory
+                    try:
+                        result = worker_memory(bb, name, *args)
+                    except Exception:
+                        conn.send(("error", traceback.format_exc()))
+                    else:
+                        conn.send(("ok", result))
+                elif target == "bb" and name == "shard_forward":
+                    args[0].run(bb, **kwargs)
+                elif target == "bb" and name == "forward":
                     bb.forward(pack(args[0], bb.device), **kwargs)
                 elif target == "bb" and name == "radix_apply_step_plan":
                     raw = args[0]

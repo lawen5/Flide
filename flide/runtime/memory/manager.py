@@ -9,7 +9,7 @@ from typing import Iterable
 from .allocator import IdAllocator, ResourceState
 from .budget import Demand, MemoryBudget
 from .lease import CopyReservation, Lease, ResourceIDs
-from .prefix import PrefixPolicy, StandalonePolicy
+from .prefix import ManagedPrefix, PrefixPolicy, StandalonePolicy
 from .metrics import snapshot
 
 
@@ -29,9 +29,11 @@ class HybridMemoryManager:
         elif self.device != "cpu":
             raise ValueError("expected cpu or a CUDA device")
         self._lock = threading.RLock()
+        self._released = threading.Condition(self._lock)
         self._writing: set[Lease] = set()
         self._write_events = {}
         self._pools = tuple(IdAllocator(spec, first) for spec, first in zip(budget.pools, (1, 0, 0)))
+        self.page_groups = {k: IdAllocator(spec, 0) for k, spec in budget.page_groups}
         self._live: dict[Lease, ResourceIDs] = {}
         self._pending: list[tuple[object, ResourceIDs]] = []
         self._cache: dict[object, ResourceIDs] = {}
@@ -71,12 +73,26 @@ class HybridMemoryManager:
             if ready:
                 self._adjust(ids, pending=-1)
         self._pending = [item for item, ready in zip(self._pending, done) if not ready]
-        return sum(done)
+        retired = sum(done)
+        if published or retired:
+            self._released.notify_all()
+        return retired
 
     def collect(self) -> int:
         """Poll once without synchronizing. Returns the number of retired leases."""
         with self._lock:
             return self._collect()
+
+    def busy_count(self):
+        """Current non-evictable block count, excluding idle cache references."""
+        with self._lock:
+            return len(self._pools[1].busy)
+
+    def busy_blocks(self):
+        """Diagnostic snapshot only. Admission uses the incremental count."""
+        with self._lock:
+            self._collect()
+            return self._pools[1].busy.copy()
 
     def _victims(self, counts):
         """Preflight in LRU order. Only cache-exclusive IDs can relieve pressure."""
@@ -93,7 +109,7 @@ class HybridMemoryManager:
             if key in seen:
                 raise ValueError("prefix policy returned a duplicate candidate")
             seen.add(key)
-            if key in self._publishing:
+            if isinstance(key, ManagedPrefix) or key in self._publishing:
                 continue
             ids = self._cache[key]
             if not any(need[j] and any(self._pools[j].state(i) == ResourceState.CACHED_IDLE
@@ -271,6 +287,19 @@ class HybridMemoryManager:
                 return None
             return CopyReservation(self._reader(ids, lease), destination)
 
+    def _rollback_unsubmitted(self, lease: Lease):
+        """Undo an acquisition that never left the allocator transaction.
+
+        No kernel has seen these IDs. Producer fences on the original cached
+        mark remain intact, and the failed round creates no new GPU work.
+        """
+        with self._lock:
+            if lease in self._writing:
+                raise RuntimeError("cannot roll back a submitted write")
+            self._adjust(self._live.pop(lease), active=-1)
+            self._write_events.pop(lease, None)
+            self._released.notify_all()
+
     def release(self, lease: Lease, *, event=None) -> bool:
         with self._lock:
             if lease not in self._live:
@@ -282,7 +311,22 @@ class HybridMemoryManager:
             self._adjust(ids, active=-1, pending=int(fence is not None))
             self._write_events.pop(lease, None)
             del self._live[lease]
+            self._released.notify_all()
             return True
+
+    def share_into(self, destination: Lease, source: Lease, offset: int, shared: tuple[int, ...]):
+        """Insert a sealed range from a live source into a private block lease."""
+        with self._lock:
+            private = self._available(destination)
+            parent = self._available(source).state_slots
+            slots = private.state_slots
+            if (not shared or not 0 <= offset <= len(slots)
+                    or parent[offset:offset + len(shared)] != shared
+                    or not set(slots).isdisjoint(shared)):
+                raise ValueError("invalid shared block range")
+            combined = slots[:offset] + shared + slots[offset:]
+            self._adjust(ResourceIDs(state_slots=shared), active=1, seal=True)
+            self._live[destination] = private._replace(state_slots=combined)
 
     def publish(self, key, lease: Lease, *, event=None) -> bool:
         """Seal cached IDs permanently for this allocation. Scratch remains private."""
@@ -290,10 +334,15 @@ class HybridMemoryManager:
             ids = self._selection(lease, None, None)
             if not any(ids):
                 raise ValueError("cannot cache an empty prefix")
-            self._policy.validate(key)
+            if isinstance(key, ManagedPrefix):
+                key.validate_binding(self, lease, ids)
+            else:
+                self._policy.validate(key)
             if key in self._cache:
                 return False
             fence = self._fence(event)
+            if isinstance(key, ManagedPrefix):
+                key.update_cache_refs(removing=False)
             if fence is not None:
                 self._publishing[key] = fence
             self._cache[key] = ids
@@ -303,6 +352,14 @@ class HybridMemoryManager:
     def lookup(self, key) -> Lease | None:
         with self._lock:
             event = self._publishing.get(key)
+            if isinstance(key, ManagedPrefix) and key in self._cache:
+                # A later round may already be queued on another stream. The reader waits
+                # on the producer event via _ids(), without synchronizing the CPU.
+                reader = self._reader(self._cache[key])
+                if event is not None:
+                    self._write_events[reader] = event
+                self._counters["hits"] += 1
+                return reader
             if key not in self._cache or (event is not None and not event.query()):
                 self._counters["misses"] += 1
                 return None
@@ -317,6 +374,8 @@ class HybridMemoryManager:
         with self._lock:
             if key not in self._cache:
                 return False
+            if isinstance(key, ManagedPrefix):
+                key.update_cache_refs(removing=True)
             ids = self._cache.pop(key)
             event = self._publishing.pop(key, None)
             if event is not None:
@@ -331,6 +390,8 @@ class HybridMemoryManager:
     def check_invariants(self):
         """Expensive consistency check for tests and debugging."""
         with self._lock:
+            for group in self.page_groups.values():
+                group.check()
             assert self._writing.issubset(self._live)
             assert self._write_events.keys() <= self._live.keys()
             assert self._publishing.keys() <= self._cache.keys()

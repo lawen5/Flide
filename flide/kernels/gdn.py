@@ -15,8 +15,8 @@ The short causal convolution reads each token's three predecessors through an in
 first tokens of a branch, nothing before a sequence's start), so no convolution state is kept either.
 
 Prefixes can run in levels (sessions: up to a save point, then the rest): slots of level 1 start from zero or from a
-saved state (by index), slots of each later level and the branches from a final state of an earlier level (by index);
-every level's final states stay available for saving.
+saved state (by index), slots of each later level and the branches from a final state of an earlier level (by index).
+Branches of fully cached prefixes can read the saved state directly, without a prefix slot.
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def _blackwell() -> bool:
     return gpu.blackwell()
 
 
-def solve(k, g, beta, cu, chunks, HV: int, chunk_size: int = 64):
+def solve(k, g, beta, cu, chunks, HV: int, chunk_size: int = 64, scratch=torch):
     """(I + A)^-1 of every chunk in the list, A the strictly lower, gated and beta-weighted part of K K^T, as
     [1, T, HV, 64] in k's dtype (fla's fused kkt + solve kernel, which returns on padding entries)."""
     from .fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_kkt_solve_kernel
@@ -39,7 +39,7 @@ def solve(k, g, beta, cu, chunks, HV: int, chunk_size: int = 64):
     if chunk_size != 64:
         raise ValueError(f"chunk size {chunk_size}: the fused solve takes 64")
     _, T, H, K = k.shape
-    A = torch.zeros(1, T, HV, chunk_size, device=k.device, dtype=k.dtype)
+    A = scratch.empty(1, T, HV, chunk_size, device=k.device, dtype=k.dtype).zero_()
     chunk_gated_delta_rule_fwd_kkt_solve_kernel[(chunks.shape[0], HV)](
         k=k, g=g, beta=beta, A=A, cu_seqlens=cu, chunk_indices=chunks, T=T, H=H, HV=HV, K=K, BT=chunk_size, BC=16)
     return A
@@ -63,7 +63,8 @@ def _config_o(HV: int) -> dict:
 def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H: tl.constexpr, HV: tl.constexpr,
             K: tl.constexpr, V: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, USE_H0: tl.constexpr,
             STORE_HT: tl.constexpr, H0_SK: tl.constexpr, H0_SV: tl.constexpr, TAKEN, HS, VN, COFF,
-            SPLIT: tl.constexpr):
+            SPLIT: tl.constexpr, POOL=None, WRITE_IDS=None, INDEXED: tl.constexpr = False,
+            READ_MAP=None, WRITE_MAP=None, READ_STRIDE=0, WRITE_STRIDE=0, LIVE_HT=None):
     """The recurrence over one slot's chunks and its outputs, with the corrected values made from the chunk's solved
     matrix: v_new = (I + A)^-1 diag(beta) (v - exp(g) (k S)), so no w, u kernel and none of its two [T, HV, 128]
     outputs. k S is formed in float32 and decayed after the product; beta (v - exp(g) k S) is formed in float32 and
@@ -76,7 +77,9 @@ def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H:
     T = eos - bos
     if TAKEN is not None:
         T = tl.where(tl.load(TAKEN + i_n) != 0, 0, T)
-    if T > 0:
+    # An exact prefix hit has no rows. Forward its initial state to ht
+    # for the branches, without changing the skip semantics of padded graph slots.
+    if T > 0 or (INDEXED and USE_H0):
         NT = tl.cdiv(T, BT)
         b_h1 = tl.zeros([64, BV], dtype=tl.float32)
         if K > 64:
@@ -97,12 +100,24 @@ def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H:
         o_c = tl.arange(0, BT)
         if USE_H0:
             src = tl.load(h0_idx + i_n).to(tl.int64)
-            p0 = h0 + (src * HV + i_h) * K * V
-            b_h1 += tl.load(p0 + o_k1[:, None] * H0_SK + o_v[None, :] * H0_SV, mask=m_k1[:, None] & m_v[None, :],
-                            other=0.0).to(tl.float32)
-            if K > 64:
-                b_h2 += tl.load(p0 + o_k2[:, None] * H0_SK + o_v[None, :] * H0_SV, mask=m_k2[:, None] & m_v[None, :],
+            if not INDEXED or src >= 0:
+                if READ_MAP is not None:
+                    physical = tl.load(READ_MAP + src).to(tl.int64)
+                    p0 = h0 + physical * READ_STRIDE + i_h * K * V
+                else:
+                    p0 = h0 + (src * HV + i_h) * K * V
+                b_h1 += tl.load(p0 + o_k1[:, None] * H0_SK + o_v[None, :] * H0_SV, mask=m_k1[:, None] & m_v[None, :],
                                 other=0.0).to(tl.float32)
+                if K > 64:
+                    b_h2 += tl.load(p0 + o_k2[:, None] * H0_SK + o_v[None, :] * H0_SV, mask=m_k2[:, None] & m_v[None, :],
+                                    other=0.0).to(tl.float32)
+            elif LIVE_HT is not None:
+                # Mixed branch launch: a freshly computed prefix lives in FP32
+                # scratch, even when the cached states above are BF16.
+                live = LIVE_HT + ((-1 - src) * HV + i_h) * K * V
+                b_h1 += tl.load(live + o_k1[:, None] * V + o_v[None, :], mask=m_k1[:, None] & m_v[None, :], other=0.)
+                if K > 64:
+                    b_h2 += tl.load(live + o_k2[:, None] * V + o_v[None, :], mask=m_k2[:, None] & m_v[None, :], other=0.)
 
         for i_t in range(NT):
             o_t = i_t * BT + o_c
@@ -173,6 +188,65 @@ def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H:
             if K > 64:
                 tl.store(pt + o_k2[:, None] * V + o_v[None, :], b_h2.to(ht.dtype.element_ty),
                          mask=m_k2[:, None] & m_v[None, :])
+
+            if WRITE_IDS is not None:
+                slot = tl.load(WRITE_IDS + i_n).to(tl.int64)
+                if slot >= 0:
+                    if WRITE_MAP is not None:
+                        target = tl.load(WRITE_MAP + slot).to(tl.int64)
+                        dst = POOL + target * WRITE_STRIDE + i_h * K * V
+                    else:
+                        dst = POOL + (slot * HV + i_h) * K * V
+                    tl.store(dst + o_k1[:, None] * V + o_v[None, :], b_h1,
+                             mask=m_k1[:, None] & m_v[None, :])
+                    if K > 64:
+                        tl.store(dst + o_k2[:, None] * V + o_v[None, :], b_h2,
+                                 mask=m_k2[:, None] & m_v[None, :])
+
+
+@triton.jit
+def _checkpoint_windows(P, WINDOW, SAVED, CONV, WRITES, HT, STATES, T, sx, TABLE, sc, ss, sh: tl.constexpr, CD: tl.constexpr,
+                        STATE_SIZE: tl.constexpr, BLOCK: tl.constexpr):
+    n, tile = tl.program_id(0), tl.program_id(1)
+    win = tl.load(WRITES + n * 3)
+    slot = tl.load(WRITES + n * 3 + 2).to(tl.int64)
+    if TABLE is not None:
+        slot = tl.load(TABLE + slot).to(tl.int64)
+    x = tile * BLOCK + tl.arange(0, BLOCK)
+    if tile * BLOCK < 4 * CD:
+        src = tl.load(WINDOW + win * 4 + x // CD, mask=x < 4 * CD, other=-1)
+        data = tl.load(P + src * sx + x % CD, mask=(src >= 0) & (src < T), other=0.)
+        if SAVED is not None:
+            if sh > 0:
+                idx = tl.load(TABLE + (src - T) // 4, mask=src >= T, other=0).to(tl.int64)
+                prev = tl.load(SAVED + idx * sh + (src - T) % 4 * CD + x % CD, mask=src >= T, other=0.)
+            else:
+                prev = tl.load(SAVED + (src - T) * CD + x % CD, mask=src >= T, other=0.)
+            data = tl.where(src >= T, prev, data)
+        tl.store(CONV + slot * sc + x, data, mask=x < 4 * CD)
+    if HT is not None:
+        row = tl.load(WRITES + n * 3 + 1).to(tl.int64)
+        state = tl.load(HT + row * STATE_SIZE + x, mask=x < STATE_SIZE, other=0.)
+        tl.store(STATES + slot * ss + x, state, mask=x < STATE_SIZE)
+
+
+def save_checkpoints(p, window, history, conv, writes, ht, states, table=None):
+    """Write directly to [slot, 4, channels]. Only the empty-root tree fallback also needs HT."""
+    cd = conv.shape[-1]
+    size = states[0].numel() if ht is not None else 0
+    _checkpoint_windows[(len(writes), triton.cdiv(max(4 * cd, size), 256))](
+        p, window, history, conv, writes, ht, states, p.shape[0], p.stride(0), table, conv.stride(0),
+        states.stride(0), history.stride(0) if history is not None and history.ndim == 3 else 0, cd, size, 256)
+
+
+@triton.jit
+def _pooled_xo(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, scale, POOL, WRITE_IDS, READ_MAP, WRITE_MAP, rs, ws, LIVE_HT,
+               H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+               BT: tl.constexpr, BV: tl.constexpr):
+    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_nh // HV, i_nh % HV, i_v, scale, H, HV, K, V, BT, BV,
+            h0 is not None, ht is not None, V, 1, None, None, None, None, False, POOL, WRITE_IDS, True,
+            READ_MAP, WRITE_MAP, rs, ws, LIVE_HT)
 
 
 @triton.jit(do_not_specialize=["T", "h0_idx", "cu", "COFF"])   # a level starts at any slot (`flat`), so these follow it
@@ -253,7 +327,7 @@ def fwd_xo(q, k, v, A, beta, g, o, cu, scale: float, h0=None, h0_idx=None, ht=No
 
 
 @triton.jit
-def _conv(X, X2, W, SRC, Q, Kt, Vt, T, sx, eps, KD: tl.constexpr, VD: tl.constexpr, BLOCK_T: tl.constexpr,
+def _conv(X, X2, W, SRC, Q, Kt, Vt, T, sx, eps, TABLE, sh, KD: tl.constexpr, VD: tl.constexpr, BLOCK_T: tl.constexpr,
           BLOCK_C: tl.constexpr, SAVED: tl.constexpr, NORM: tl.constexpr):
     pid_t, pid_c = tl.program_id(0), tl.program_id(1)
     t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
@@ -272,8 +346,13 @@ def _conv(X, X2, W, SRC, Q, Kt, Vt, T, sx, eps, KD: tl.constexpr, VD: tl.constex
         xs = tl.load(X + s[:, None].to(tl.int64) * sx + c[None, :], mask=ok[:, None] & mc[None, :], other=0.0)
         if SAVED:   # predecessors before a resumed segment: rows of the saved convolution windows
             far = (s >= T) & mt
-            xs += tl.load(X2 + (s - T)[:, None].to(tl.int64) * C + c[None, :], mask=far[:, None] & mc[None, :],
-                          other=0.0)
+            saved_row = (s - T).to(tl.int64)
+            if TABLE is not None:
+                block = tl.load(TABLE + saved_row // 4, mask=far, other=0).to(tl.int64)
+                addr = block * sh + (saved_row % 4) * C
+            else:
+                addr = saved_row * C
+            xs += tl.load(X2 + addr[:, None] + c[None, :], mask=far[:, None] & mc[None, :], other=0.0)
         acc += xs.to(tl.float32) * tl.load(W + c * 4 + (2 - j), mask=mc, other=0.0).to(tl.float32)[None, :]
     y = acc * tl.sigmoid(acc)
     if NORM:   # queries and keys L2-normalized per head (one head per block of channels), as fla's l2norm_fwd does it
@@ -288,15 +367,15 @@ def _conv(X, X2, W, SRC, Q, Kt, Vt, T, sx, eps, KD: tl.constexpr, VD: tl.constex
         tl.store(Vt + t64[:, None] * VD + (c[None, :] - 2 * KD), y.to(Vt.dtype.element_ty), mask=m)
 
 
-def conv(x, weight, src, kd: int, vd: int, saved=None, l2norm_heads: int = 0):
+def conv(x, weight, src, kd: int, vd: int, saved=None, l2norm_heads: int = 0, table=None, scratch=torch):
     """Causal depthwise convolution (width 4) and SiLU over a flat stream. x [T, >= 2*kd + vd] (row stride free),
     weight [2*kd + vd, 4], src [3, T] int32: stream index of each token's predecessor 1, 2 and 3 back (-1: none;
     T + r: row r of `saved` [rows, 2*kd + vd], contiguous). Returns q [T, kd], k [T, kd], v [T, vd], each contiguous;
     with `l2norm_heads` (the key head size, which must be the 128-channel block), q and k L2-normalized per head."""
     T = x.shape[0]
-    q = torch.empty(T, kd, device=x.device, dtype=x.dtype)
-    k = torch.empty(T, kd, device=x.device, dtype=x.dtype)
-    v = torch.empty(T, vd, device=x.device, dtype=x.dtype)
+    q = scratch.empty(T, kd, device=x.device, dtype=x.dtype)
+    k = scratch.empty(T, kd, device=x.device, dtype=x.dtype)
+    v = scratch.empty(T, vd, device=x.device, dtype=x.dtype)
     BLOCK_C = (kd | vd | 128) & -(kd | vd | 128)   # a block's channels, inside one of q, k, v: 128, fewer if narrow
     if BLOCK_C < 16:
         raise ValueError(f"key / value widths {kd} / {vd} must be multiples of 16")
@@ -304,7 +383,8 @@ def conv(x, weight, src, kd: int, vd: int, saved=None, l2norm_heads: int = 0):
     grid = (triton.cdiv(T, BLOCK_T), (2 * kd + vd) // BLOCK_C)
     if l2norm_heads and l2norm_heads != BLOCK_C:
         raise ValueError(f"fused L2 norm needs key heads of {BLOCK_C} channels, not {l2norm_heads}")
-    _conv[grid](x, x if saved is None else saved, weight, src, q, k, v, T, x.stride(0), 1e-6, KD=kd, VD=vd,
+    _conv[grid](x, x if saved is None else saved, weight, src, q, k, v, T, x.stride(0), 1e-6, table,
+                saved.stride(0) if saved is not None else 0, KD=kd, VD=vd,
                 BLOCK_T=BLOCK_T, BLOCK_C=BLOCK_C, SAVED=saved is not None, NORM=bool(l2norm_heads), num_warps=4)
     return q, k, v
 
@@ -341,13 +421,13 @@ def _gluon():
     return gdn_sm90
 
 
-def gates(p, nv: int):
+def gates(p, nv: int, scratch=torch):
     """The beta logits and gate inputs of a Gated DeltaNet projection (the last 2 * nv columns of p) -> sigmoid(beta)
     float32 [1, T, nv] (as fla's fused_beta_sigmoid) and the gate input [1, T, nv] contiguous."""
     T = p.shape[0]
     tail = p[:, p.shape[1] - 2 * nv:]
-    beta = torch.empty(1, T, nv, device=p.device, dtype=torch.float32)
-    a = torch.empty(1, T, nv, device=p.device, dtype=p.dtype)
+    beta = scratch.empty(1, T, nv, device=p.device, dtype=torch.float32)
+    a = scratch.empty(1, T, nv, device=p.device, dtype=p.dtype)
     if T:
         _gates[(triton.cdiv(T, 64),)](tail, beta, a, T, p.stride(0), NV=nv, BLOCK_H=triton.next_power_of_2(nv),
                                       BLOCK_T=64, num_warps=4)
@@ -355,13 +435,19 @@ def gates(p, nv: int):
 
 
 def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=None, resume_idx=None,
-         chunk_size: int = 64, split: bool = False):
+         chunk_size: int = 64, split: bool = False, *, checkpoint=None, indexed=False, table=None,
+         forward_empty=False, direct_branches=False, scratch=torch):
     """Gated DeltaNet over a flat stream: (output [1, T, HV, V], final states [sum(levels), HV, K, V] float32 of the
     prefix slots, level by level). q, k [1, T, H, K] L2-normalized per head; v [1, T, HV, V]; a [1, T, HV] the raw gate
     input, beta [1, T, HV] through its sigmoid (`conv(..., l2norm_heads=...)`, `gates`); cu [S + 1] over all slots
     (the prefix levels' slots in order, then the branch slots); chunks [NT, 2] the stream's chunk list (slot, chunk),
     padded with chunks of an empty slot; h0_idx [S - levels[0]]: for every slot after level 1, the final state (row of
     the returned states) it starts from; level 1 starts from resume[resume_idx[i]] when given, else from zero.
+    `checkpoint`: optional (FP32/BF16 state pool, destination IDs) for prefix levels. A negative ID
+    skips the store. With `indexed`, a negative first-level resume ID starts at zero.
+    `forward_empty`: propagate dense resume states through zero-token prefix slots on exact hits.
+    `direct_branches`: exact hits have no prefix slot. Branch IDs >= 0 read resume rows,
+    negative IDs read ht[-1 - id]. With no live prefix levels, ht is None.
     `split`: each slot's recurrence keeps the state at the start of every chunk, and the outputs of all chunks run
     after it in parallel (`chunk_o`, the same bits); quicker when a round is one or a few long sequences, whose
     recurrences alone would leave most of the GPU idle."""
@@ -370,11 +456,16 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
     _, T, HV, V = v.shape
     K = k.shape[-1]
     g = gdn_gate_chunk_cumsum(a, A_log, chunk_size, scale=RCP_LN2, dt_bias=dt_bias, cu_seqlens=cu, chunk_indices=chunks)
-    A = solve(k, g, beta, cu, chunks, HV, chunk_size)
-    o = torch.empty_like(v)
-    ht = torch.empty(sum(levels), HV, K, V, device=k.device, dtype=torch.float32)
-    P0 = levels[0]
-    sm90 = None if split else _gluon()   # (a stream shorter than LONG_SLOT has no slot it would take)
+    A = solve(k, g, beta, cu, chunks, HV, chunk_size, scratch)
+    o = scratch.empty(*v.shape, device=v.device, dtype=v.dtype)
+    if direct_branches and resume is None:
+        raise ValueError("direct GDN branches need resume states")
+    ht = scratch.empty(sum(levels), HV, K, V, device=k.device, dtype=torch.float32) if levels else None
+    P0 = levels[0] if levels else 0
+    pooled = checkpoint is not None or indexed or forward_empty or direct_branches
+    if pooled and (split or K > 128):
+        raise ValueError("indexed GDN requires unsplit recurrence and key head dim <= 128")
+    sm90 = None if split or pooled else _gluon()   # (a stream shorter than LONG_SLOT has no slot it would take)
     sm90 = sm90 if sm90 is not None and T >= LONG_SLOT and sm90.usable(q, k, v, A, chunk_size) else None
     if split:   # per slot, the row of its first chunk among the chunk states
         nc = (cu[1:] - cu[:-1] + chunk_size - 1) // chunk_size
@@ -392,15 +483,28 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
         step = GRID_Y // HV // 16 * 16
         for s in range(0, max(c.shape[0] - 1, 1), step):
             part = [None if x is None else x[s: s + step] for x in (idx, last, taken)]
+            direct = last is None and direct_branches
+            if pooled and (last is not None or direct):
+                cfg = _config_o(HV)
+                dest, writes = checkpoint if checkpoint is not None and not direct else (None, None)
+                read_map = table if indexed and (at == 0 or direct) else None
+                seg = c[s: s + step + 1]
+                _pooled_xo[(triton.cdiv(V, cfg["BV"]), (len(seg) - 1) * HV)](
+                    q, k, v, A, beta, g, o, h0, part[0], part[1], seg, K ** -0.5, dest,
+                    None if writes is None else writes[at + s:], read_map, table if not direct else None,
+                    h0.stride(0) if h0 is not None else 0, dest.stride(0) if dest is not None else 0,
+                    ht if direct else None, q.shape[2], HV, K, V, chunk_size, **cfg)
+                continue
             fwd_xo(q, k, v, A, beta, g, o, c[s: s + step + 1], K ** -0.5, h0=h0, h0_idx=part[0], ht=part[1],
                    chunk_size=chunk_size, taken=part[2], split=(hs, vn, coff[at + s:]) if split else None)
 
-    xo(cu[: P0 + 1], resume, resume_idx, ht[:P0], 0)
+    if levels:
+        xo(cu[: P0 + 1], resume, resume_idx, ht[:P0], 0)
     at = P0
     for n in levels[1:]:
         xo(cu[at: at + n + 1], ht, h0_idx[at - P0: at - P0 + n], ht[at: at + n], at)
         at += n
-    xo(cu[at:], ht, h0_idx[at - P0:], None, at)
+    xo(cu[at:], resume if direct_branches else ht, h0_idx[at - P0:], None, at)
     if split:
         chunk_o(q, k, g, o, hs, vn, cu, chunks, coff, K ** -0.5, chunk_size)
     return o, ht

@@ -45,9 +45,12 @@ from ...formats.base import FINAL
 from ...kernels import attention as attn_kernel
 from ...kernels.fp8 import mm
 from ..base import norm_eps
-from ..pack import PackedBatch
+from ..pack import PACKED_INPUT_BYTES, PackedBatch
+from ...runtime.memory.spec import MemorySpec
+from ...runtime.memory.workspace import with_workspace
+from ..qwen35.memory_spec import layer_layout
 from ..qwen35.decoder import Qwen35
-from ..qwen35.ops import ffn, qk_norm_rope
+from ..qwen35.ops import qk_norm_rope
 from ..qwen35.ops import gate as gate_out
 from .ops import _rms, _rope, gated_residual, inject, last_seen, ngram_ids, ple, prev_rows  # noqa: F401
 from .ops import stack_projections
@@ -156,6 +159,15 @@ class Qwen4(Qwen35):
     block_attention = True   # QSA over what a block query sees (qsa_select, qsa.QsaMeta.last)
     prefix_attention = False
     session_states = False
+    # QSA and the hyper-connection streams have different scratch and cache layouts.
+    unified_prefix = False
+    nvfp4_types = ()
+
+    def memory_spec(self, mark_dtype="fp32"):
+        # QSA and PLE read the original stream. Only the shared projection,
+        # GDN and dense FFN kernels have scratch that can be rewound per layer.
+        layout = tuple((row + PACKED_INPUT_BYTES, state, 0) for row, state, _ in layer_layout(self))
+        return MemorySpec(self.dtype, (), workspace=layout, packed_inputs=True)
 
     @staticmethod
     def refuse(options: dict) -> None:
@@ -335,15 +347,15 @@ class Qwen4(Qwen35):
             got = self.ngram_rows(i, rows)
         return got.view(T, -1).to(self.dtype)
 
-    def _gdn_out(self, o, z, m):
+    def _gdn_out(self, o, z, m, scratch=torch):
         """Gated DeltaNet's output norm; a sigmoid gate as transformers' RMSNormGated computes it (float32 norm,
         weight in the model's dtype, the gate in float32, rounded once)."""
         if self.gdn_gate == "silu":
-            return super()._gdn_out(o, z, m)
+            return super()._gdn_out(o, z, m, scratch)
         if o.is_cuda:   # one kernel (hc.py), the same roundings
             from .hc import gdn_out_sigmoid
 
-            return gdn_out_sigmoid(o, z, m.norm.weight, norm_eps(m.norm))
+            return gdn_out_sigmoid(o, z, m.norm.weight, norm_eps(m.norm), scratch=scratch)
         T, nv, dv = o.shape
         of = o.float()
         h = m.norm.weight * (of * torch.rsqrt(of.pow(2).mean(-1, keepdim=True) + norm_eps(m.norm))).to(o.dtype)
@@ -372,6 +384,7 @@ class Qwen4(Qwen35):
         return self._graphs
 
     @torch.inference_mode()
+    @with_workspace
     def forward(self, b: PackedBatch, pad_to: int | None = None) -> dict:
         if any(k is not FINAL for k in b.reads):
             raise ValueError("qwen4: reads after the last layer only")
@@ -409,7 +422,7 @@ class Qwen4(Qwen35):
                 H = H + ple(layer.ple, H, self._ngram_features(i, ids, ng_prev), conv_rows)
             x, H, g = gated_residual(layer.attn_hyper_connection, H, Hn=Hn)
             if self.layer_types[i] == "linear_attention":
-                d = self._gated_delta(layer.linear_attn, w, x, b, i)
+                d = self._gated_delta(layer.linear_attn, w, x, self._gdn_layout(b), b.resumes, b.saved, i)
             else:
                 if mask is None:
                     mask = self._attn_meta(b)
@@ -420,9 +433,9 @@ class Qwen4(Qwen35):
             H, Hn = inject(H, d, g, norm=layer.mlp_hyper_connection.hc_norm)
             x, H, g = gated_residual(layer.mlp_hyper_connection, H, Hn=Hn)
             if i + 1 < L and not (prev is not None and i + 1 in self.ngram):
-                H, Hn = inject(H, ffn(w, x), g, norm=self.layers[i + 1].attn_hyper_connection.hc_norm)
+                H, Hn = inject(H, self._eager_ffn(w, x), g, norm=self.layers[i + 1].attn_hyper_connection.hc_norm)
             else:
-                H, Hn = inject(H, ffn(w, x), g), None
+                H, Hn = inject(H, self._eager_ffn(w, x), g), None
         out = {}
         if FINAL in b.reads:
             out[FINAL] = gated_residual(self.lm.hyper_connection_mixer, H.index_select(0, b.reads[FINAL]))

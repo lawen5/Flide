@@ -18,15 +18,19 @@ import torch
 from .. import backbones, formats, platforms, settings
 from ..formats.base import FINAL, Plan, Read, check_branch_media, check_limits, rooted as _rooted
 from ..formats.checkpoint import FileConfig, model_config, resolve_model
-from ..backbones.pack import Job, pack
+from ..backbones.pack import PACKED_INPUT_BYTES, Job, pack
 from ..backbones import quant
 from .env import async_copies, check_cuda, check_torch, copies_done, empty_cache, synchronize, torch_fix
-from .schedule import group as group_pieces, schedule, split_plan
+from .schedule import MicroBatch, group as group_pieces, schedule, split_plan
 from ..kernels import gpu, launcher
 from . import kcache
 from .memory import HybridMemoryManager, MemoryBudget
+from .memory.admission import ChunkLayout, ExecutionPlan, PackedPlanner, RequestPlan, RoundCapacity
+from .memory.budget import WorkspaceCapacityError
+from .memory.attention_metadata import PackedMaps, chunk_map_bytes, tree_map_bytes
+from .memory.checkpoint import PrefixCheckpoint
 from ..formats.schema import SystemOneRequest
-from .session import BLOCK, _Hashes, Entry, auto_bytes, reserve
+from .session import BLOCK, KEEP, _Hashes, Entry, auto_bytes, reserve
 from .tree_plan import PackedTokenTracker, TreeRequest, build_tree_plan
 from .radix_arena import RadixKVArena
 
@@ -162,16 +166,9 @@ class _Kept:
 
 
 def eager_tokens(model_type: str, backbone) -> int | None:
-    """The length from which a request runs faster packed, at its exact length, than from the CUDA graphs, which pad it
-    to their ladder and run its recurrence in fewer, longer programs (bench/path_cross.py on an H200: the dense Qwen3.5
-    models of 9B and more); None where the graphs stay ahead at every length served."""
-    if model_type not in ("qwen3_5", "qwen3_5_text"):
-        return None
-    layers = getattr(backbone, "layers", None)
-    if layers is None:
-        return None
-    params = sum(p.numel() for p in layers.parameters())
-    return 3072 if params >= 20e9 else 4096 if params >= 6e9 else None
+    """Ask the loaded backbone where packed execution overtakes padded graphs."""
+    crossover = getattr(backbone, "eager_threshold", None)
+    return crossover(model_type) if crossover is not None else None
 
 
 def session_saves(snaps, mark: int | None) -> list:
@@ -282,10 +279,10 @@ class Engine:
 
     def __init__(self, model: str, format: str | None = None, device: str | None = None, dtype: str | None = None,
                  budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
-                 session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
+                 session_cache_gb: float | str = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
                  adapters=None, share: "Engine | None" = None, adapter: str | None = None, prefill_chunk: int = 0,
                  stream_cache_gb: float = 2.0,
-                 experimental_prefix_tree: bool = False, session_mark_dtype: str = "fp32",
+                 experimental_prefix_tree: bool = False, session_mark_dtype: str = "auto",
                  attention_backend: str | None = None, **format_options):
         """`device`: cuda:N (default cuda:0); "mlx", the default on a Mac, is the MLX engine (`__new__`); NAME:N, the
         device of the platform a package registers as NAME (`platforms`), which loads the backbone.
@@ -294,7 +291,14 @@ class Engine:
         `share`: run on that engine's backbone as its adapter named `adapter`. `dtype`: None is the family's
         (Format.dtype), else bfloat16. `prefill_chunk`: tokens a long prefix runs in at a time on the packed path
         (`_prefill`), a multiple of 64; 0 runs every prefix whole. `stream_cache_gb`: the states of live streams
-        (formats.base.Plan.stream) held at once, those fed least recently let go past it."""
+        (formats.base.Plan.stream) held at once, those fed least recently let go past it.
+        `experimental_prefix_tree`: enable tree execution and cross-request prefix caching. On managed
+        CUDA backbones, `session_cache_gb` limits workspace and KV/state blocks even when caching is off.
+        Zero or "auto" selects automatic sizing. Other backbones retain their own session cache semantics."""
+        if "state_pool_slots" in format_options:
+            raise TypeError("state_pool_slots was removed. Use experimental_prefix_tree=True instead.")
+        if experimental_prefix_tree and not session_cache_gb:
+            session_cache_gb = "auto"
         device = str(device or getattr(share, "device", None) or "cuda:0")
         self.device, self.platform = device, platforms.get(device)
         if self.platform is not None:
@@ -319,6 +323,7 @@ class Engine:
             settings.batch_invariant = True
         self.adapter = adapter
         self._slots = None   # the adapters' LoRA slots when several share the backbone
+        self.state_pool = None
         self.streams = None   # session.Streams, made at a live stream's first part
         self.live_paths = {"graph": 0, "packed": 0}   # live streams' parts run each way
         self.tree_way = None   # how the last prefix-tree round ran (_run_tree): "graph" only when its graphs say so
@@ -355,12 +360,19 @@ class Engine:
         run_dir = family.run_dir(self.model_dir)
         if run_dir != self.model_dir:   # laid out by the family: its config may be another file
             self.model_dir, config = run_dir, model_config(run_dir)
+        if self.experimental_prefix_tree:
+            self.session_mark_dtype = settings.validate_prefix_tree_options(
+                self.experimental_prefix_tree, settings.resolve_mark_dtype(config, session_mark_dtype),
+                batch_invariant,
+            )
+        else:
+            self.session_mark_dtype = "fp32"
         if not getattr(config, "model_type", None):   # a config.json of the checkpoint's own layout
             raise ValueError(f"{self.model_dir}: its config.json names no model_type, so no backbone reads it")
         if self.platform is None:
-            backbones.get(config.model_type)   # a model type no backbone runs is refused before the family loads it
+            backbone_cls = backbones.get(config.model_type)
             if (backbone_options or {}).get("quantize") in ("nvfp4", "fp4"):
-                if config.model_type not in ("qwen3_5_moe", "qwen3_5_moe_text") or adapters is not None:
+                if config.model_type not in getattr(backbone_cls, "nvfp4_types", ()) or adapters is not None:
                     raise ValueError("NVFP4 requires Qwen3.5 MoE without adapters")
                 if int(backbone_options.get("tp") or 1) > 1:
                     raise ValueError("NVFP4 requires a single GPU")
@@ -376,6 +388,16 @@ class Engine:
         if family.merge_lora:
             options["merge_lora"] = True
         tp_size = int(options.pop("tp", 1) or 1)
+        cuda_runtime = kernels and device.startswith("cuda")
+        # Only recurrent hit graphs require a different loader configuration.
+        # Runtime memory planning is selected from the loaded shard's spec below.
+        hit_graphs = (cuda_runtime and self.experimental_prefix_tree
+                      and getattr(backbone_cls, "unified_prefix", False))
+        self.hit_graphs = None
+        if hit_graphs or (cuda_runtime and tp_size > 1 and self.experimental_prefix_tree):
+            if tp_size == 1 and capture is not False and options.get("cuda_graphs", True):
+                self.hit_graphs = backbone_cls.prefix_hit_graphs(config)
+            options["cuda_graphs"] = False
         int8 = kernels and options.get("quantize") == "int8"   # (a platform quantizes in its load_backbone)
         if int8:   # read as int8, smoothed after the calibration below
             if tp_size > 1 or not hasattr(backbones.get(config.model_type), "calibrate_int8"):
@@ -392,8 +414,6 @@ class Engine:
         elif tp_size > 1:   # rank 0 here, the other ranks in worker processes (runtime/tp.py)
             if adapters is not None:
                 raise ValueError("several LoRA adapters do not run under tensor parallelism yet")
-            if (session_cache_gb == "auto" or session_cache_gb > 0) and not self.experimental_prefix_tree:
-                raise ValueError("tensor parallel runs without the session cache")
             from . import tp
 
             tp_kw: dict[str, Any] = {}
@@ -405,15 +425,11 @@ class Engine:
             from .. import lora
 
             with lora.serving(adapters) if adapters is not None else contextlib.nullcontext():
-                self.backbone = backbones.get(config.model_type).load(self.model_dir, device=device, dtype=dtype,
-                                                                      **options)
+                self.backbone = backbone_cls.load(self.model_dir, device=device, dtype=dtype, **options)
             if adapters is not None:   # the adapters' slots, zero for this engine: the base model
                 self._slots = lora.Slots(adapters)
         if kernels:
             kcache.tune()   # autotuner picks from the kernel bundles, now that the kernels' modules are loaded
-        if self.experimental_prefix_tree and not hasattr(getattr(self.backbone, "_local", self.backbone), "forward_tree"):
-            raise ValueError(f"--prefix-tree: the {config.model_type} backbone has no prefix-tree forward "
-                             "(Qwen3.5 has one)")
         if self.prefill_chunk and getattr(self.backbone, "chunked_rows", False):
             self.backbone.prefill_rows = self.prefill_chunk
             log.info("--prefill-chunk: the %s backbone runs every prefix whole, its per-token work %d tokens at a time",
@@ -440,31 +456,50 @@ class Engine:
         if budget is None and self.budget != 65536:
             log.info("budget %d tokens per micro-batch on a card of 24 GB or less (--budget sets it)", self.budget)
         self.sessions = None
-        auto = session_cache_gb == "auto"   # sized from the memory left once the model is up and warm
-        if (auto or session_cache_gb > 0) and not getattr(self.backbone, "session_states", True):
+        describe = getattr(self.backbone, "memory_spec", None)
+        spec = describe(self.session_mark_dtype) if cuda_runtime and describe is not None else None
+        self._memory_spec = spec
+        pooled = bool(spec and spec.workspace)
+        self._tp_pool = pooled and tp_size > 1
+        if self._tp_pool:
+            self.backbone.check_layout(spec)
+        if self.experimental_prefix_tree:
+            if pooled:
+                if (not spec.attention or not getattr(self.backbone, "session_states", True)
+                        or needs != "causal" or adapters or midloop):
+                    raise ValueError(f"--prefix-tree: {config.model_type} does not support prefix reuse in this mode")
+            elif not hasattr(getattr(self.backbone, "_local", self.backbone), "forward_tree"):
+                raise ValueError(f"--prefix-tree: the {config.model_type} backbone has no prefix-tree forward")
+        # Plugin-owned runtimes without a spec keep their own session policy.
+        auto = session_cache_gb == "auto"
+        manual = None if auto or not session_cache_gb else int(session_cache_gb * 2**30)
+        cache_enabled = self.experimental_prefix_tree if pooled else auto or session_cache_gb > 0
+        if tp_size > 1 and not pooled and cache_enabled and not self.experimental_prefix_tree:
+            raise ValueError("tensor parallel runs without the session cache")
+        if cache_enabled and not getattr(self.backbone, "session_states", True):
             log.info("%s keeps no session states yet: the session cache is off", config.model_type)
-            auto, session_cache_gb = False, 0.0
-        if (auto or session_cache_gb > 0) and needs != "causal":   # _session_ok refuses every such plan
-            log.info("the %s family reads its prefix both ways (attention %r), so a saved state cannot resume it: the "
-                     "session cache is off", family.name, needs)
-            auto, session_cache_gb = False, 0.0
-        if (auto or session_cache_gb > 0) and tp_size > 1:
+            cache_enabled = False
+        if cache_enabled and needs != "causal":
+            log.info("the %s family reads its prefix both ways (attention %r), so the session cache is off",
+                     family.name, needs)
+            cache_enabled = False
+        if cache_enabled and tp_size > 1 and not pooled:
             local_bb = getattr(self.backbone, "_local", self.backbone)
             if not hasattr(local_bb, "radix_apply_step_plan"):
                 log.warning("tensor parallel %s backbone has no worker-rank RadixKVArena yet: disabling session cache",
                             config.model_type)
-                auto, session_cache_gb = False, 0.0
-        if auto or session_cache_gb > 0:
+                cache_enabled = False
+        if cache_enabled:
             if session_min_tokens is None:
-                session_min_tokens = session_floor(self.backbone)
+                session_min_tokens = 1024 if pooled else session_floor(self.backbone)
                 log.info("session cache saves prefixes of %d tokens or more (--session-min-tokens sets it)",
                          session_min_tokens)
-            budget_bytes = 0 if auto else int(session_cache_gb * 2 ** 30)
             if self.experimental_prefix_tree:
                 self.sessions = RadixKVArena(
-                    budget_bytes=budget_bytes,
+                    budget_bytes=manual or 0,
                     min_tokens=session_min_tokens,
                     mark_dtype=self.session_mark_dtype,
+                    final_only=pooled,
                     device=self.backbone.device,
                     dtype=getattr(self.backbone, "dtype", None),
                 )
@@ -475,9 +510,16 @@ class Engine:
             else:
                 from .session import SessionCache
 
-                self.sessions = SessionCache(budget_bytes, min_tokens=session_min_tokens)
+                self.sessions = SessionCache(manual or 0, min_tokens=session_min_tokens)
         if int8:
             self._quantize_int8()
+        if pooled:
+            text = config.get_text_config() if hasattr(config, "get_text_config") else config
+            self._model_context = getattr(text, "max_position_embeddings", None)
+            self._requested_tokens = int(format_options.get("max_request_tokens") or 0) or None
+            gc.collect()
+            torch.cuda.empty_cache()
+
         graphs = getattr(self.backbone, "request_graphs", lambda: None)()
         self._diagnostic_graphs = graphs
         if kernels:
@@ -514,17 +556,20 @@ class Engine:
                 graphs.capture_tree(max_tokens=limit)
         mem_graphs = _gib(self.backbone.device)
         self._capture_on = capture is not False
-        if self.sessions is not None and not auto:
-            if hasattr(self.backbone, "kv_arena"):
+        if self.sessions is not None and not auto and not pooled:
+            if self._has_kv_store():
                 self._attach_store(self.sessions.budget)
             else:
                 reserve(self.sessions.budget, self.backbone.device)
-        if capture is not False:
-            if kernels:
-                kcache.tune()
-            self.warmup()
-        if auto:
-            self.sessions.budget = self._auto_cache()
+        if capture is not False and kernels:
+            kcache.tune()
+        if pooled:
+            self._plan_runtime_pool(manual, mem, mem_graphs)
+        else:
+            if capture is not False:
+                self.warmup()
+            if auto and self.sessions is not None:
+                self.sessions.budget = self._auto_cache()
         # S1/R1: When physical arena pools exist (layer_shapes populated), bind finalized pools and capture AFTER auto_cache.
         if can_capture_tree and defer_tree_capture:
             if self.sessions is not None and tp_size == 1 and hasattr(graphs, "attach_tree_arena"):
@@ -540,6 +585,111 @@ class Engine:
         log.info("memory: model %.2f GiB, graphs %.2f GiB (%d), sessions and work space %.2f GiB, reserved %.2f GiB, "
                  "device used %.2f GiB",
                  mem[0], mem_graphs[1] - mem[1], n_graphs, end[1] - mem_graphs[1], end[1], end[2])
+
+    def _validate_chunk(self):
+        if not self.prefill_chunk or not getattr(self.backbone, "chunked_prefill", False):
+            return
+        ws = self.backbone.layer_workspace
+        pool = ws.pool
+        chunk = self.prefill_chunk
+        # One terminal checkpoint is a single prefix level plus two dummy rows.
+        workspace = ws.blocks_for(chunk + 2)
+        history = pool.required(chunk + 1)
+        if (chunk + 2 > ws.token_limit(ws.storage.nbytes)
+                or history > pool.blocks):
+            raise ValueError(
+                f"--prefill-chunk {chunk} needs {workspace} workspace blocks and at least "
+                f"{history} KV/state blocks, pool has {pool.blocks} blocks "
+                f"and {pool.workspace_blocks} dedicated workspace blocks")
+
+    def _plan_runtime_pool(self, manual, mem, mem_graphs):
+        from .memory.capacity import DeviceProfile, profile_batch, rank_budget
+        from .memory.block_pool import BlockPool
+
+        dev = self.backbone.device
+        minimum = self.sessions.min_tokens if self.sessions is not None else None
+        chunk = self.prefill_chunk if getattr(self.backbone, "chunked_prefill", False) else 0
+
+        def capacity(available, peak=0):
+            return BlockPool.capacity_plan(
+                self._memory_spec, available, minimum, tokens=self.budget,
+                chunk=chunk, model_limit=self._model_context, requested=self._requested_tokens,
+                workspace_peak=peak)
+
+        # Do not warm a manual budget with an impossible batch. The final
+        # plan still accounts for measured scratch and the external peak.
+        ceiling = capacity(manual) if manual is not None else None
+        while True:
+            sampled = max(2, self.budget, chunk + 2)
+            workspace_limit = None
+            if ceiling is not None:
+                sampled = min(sampled, ceiling.max_forward)
+                scratch = ceiling.budget.workspace_blocks
+                workspace_limit = scratch.capacity * scratch.unit_bytes
+            try:
+                workers = []
+                if self._tp_pool:
+                    (peak, measurements), workers = self.backbone.profile_shards(
+                        self._memory_spec, sampled, workspace_limit)
+                    measurements["workspace_peak_bytes"] = max(
+                        [measurements["workspace_peak_bytes"]] + [w[3] for w in workers])
+                else:
+                    peak, measurements = profile_batch(self.backbone, self._memory_spec, sampled, workspace_limit)
+                break
+            except torch.OutOfMemoryError:
+                if self._tp_pool or self._budget_given or self.budget <= max(2, chunk + 2):
+                    raise
+            self.budget = max(2, chunk + 2, self.budget // 2)
+            gc.collect()
+            torch.cuda.empty_cache()
+            log.warning("reduced automatic microbatch budget to %d after profiling OOM", self.budget)
+        torch.cuda.synchronize(dev)
+        torch.cuda.empty_cache()
+        free, total = torch.cuda.mem_get_info(dev)
+        graph_bytes = int(max(0, mem_graphs[1] - mem[1]) * 2**30)
+        profile = DeviceProfile(free, total, peak, graph_bytes, sampled)
+        ranks = [profile, *(DeviceProfile(f, t, peak, 0, sampled) for f, t, peak, _ in workers)]
+        available, limits = rank_budget(ranks, manual, KEEP)
+        plan = capacity(available, measurements["workspace_peak_bytes"])
+        self._pool_plan = plan
+        if self._tp_pool:
+            self.backbone.install_shards(self._memory_spec, plan.budget, self._init_planned_pool)
+        else:
+            self._init_planned_pool(plan.budget)
+        pool = self.runtime_pool
+        self.pool_profile = dict(
+            prefix_caching=self.sessions is not None, rank_available_bytes=limits, tp_size=len(ranks),
+            mode="manual" if manual is not None else "auto", free_after_warmup=free,
+            device_bytes=total, transient_peak_bytes=peak, graph_reserved_bytes=graph_bytes,
+            **measurements,
+            workspace_bytes=self.backbone.layer_workspace.allocated_bytes,
+            accumulator_bytes=self.backbone.layer_workspace.accumulator_bytes,
+            cache_bytes=pool.nbytes if pool is not None else 0,
+            sample_tokens=sampled, safety_bytes=0 if manual is not None else int(total * KEEP),
+            budget_bytes=available, max_cold_prefix_tokens=plan.max_prefix,
+            max_forward_tokens=plan.max_forward, max_prefix_levels=plan.max_levels,
+            model_context_tokens=self._model_context,
+            allocator="torch", committed_bytes=plan.budget.planned_bytes)
+        log.info("runtime pool %s: %d blocks + %d dedicated workspace blocks, "
+                 "cold prefix up to %d tokens, forward up to %d tokens, %.2f GiB transient peak",
+                 self.pool_profile["allocator"], plan.budget.state_slots.capacity +
+                 sum(group.capacity for _, group in plan.budget.page_groups),
+                 plan.budget.workspace_blocks.capacity, plan.max_prefix, plan.max_forward, peak / 2**30)
+
+    def _init_planned_pool(self, budget):
+        """One allocator serves private history and optional persistent prefix references."""
+        from .memory.block_pool import BlockPool
+
+        pool = BlockPool(self._memory_spec, self.init_memory_manager(budget), self.sessions)
+        if pool.store is not None:
+            self._bind_store(pool.store)
+        elif self.sessions is not None:
+            self.sessions.budget = pool.nbytes
+        # Only the mixed layout exposes GDN state marks to the decoder.
+        self.state_pool = pool if self.sessions is not None and pool.store is None else None
+        self.backbone.layer_workspace = pool.make_workspace(self._memory_spec)
+        self.runtime_pool = pool
+        self._validate_chunk()
 
     def init_memory_manager(self, budget: MemoryBudget) -> HybridMemoryManager:
         """Configure ID accounting after loading and before serving. Existing tensor caches stay separate."""
@@ -584,6 +734,14 @@ class Engine:
         self.budget = budget or share.budget
         self._budget_given = budget is not None or share._budget_given
         self.prefill_chunk = self.prefill_chunk or share.prefill_chunk
+        self._memory_spec = getattr(share, "_memory_spec", None)
+        self.runtime_pool = getattr(share, "runtime_pool", None)
+        self.pool_profile = getattr(share, "pool_profile", None)
+        self._model_context = getattr(share, "_model_context", None)
+        self._pool_plan = getattr(share, "_pool_plan", None)
+        if self.runtime_pool is not None:
+            self.memory_manager = self.runtime_pool.manager
+            self._validate_chunk()
         self.sessions = None
         self.experimental_prefix_tree = share.experimental_prefix_tree
         self.session_mark_dtype = share.session_mark_dtype
@@ -617,12 +775,16 @@ class Engine:
     def warmup(self) -> None:
         """One packed forward over made-up requests, so the kernels of the packed path (requests the graphs do not
         take, rounds of several requests) are compiled before the first real one instead of stalling it."""
+        # Pool planning already ran two packed probes sized for this workspace.
+        # The legacy fixed shapes and dense snapshot warmup can exceed it.
+        if getattr(self, "pool_profile", None) is not None:
+            return
         t0 = time.perf_counter()
         rng = random.Random(0)
         tok = lambda n: [rng.randrange(100, 30000) for _ in range(n)]
         plans = [Plan(tok(300), [tok(40), tok(25), tok(60)], (Read(None),)), Plan(tok(1500), [tok(50)], (Read(None),)),
                  Plan(tok(70), [tok(9)], (Read(None),))]
-        full = self.sessions is not None and hasattr(self.backbone, "kv_arena")
+        full = self.sessions is not None and self._has_kv_store()
         saved, self.sessions = self.sessions, None
         try:
             self.run_plans(plans)
@@ -695,12 +857,19 @@ class Engine:
                 return split(outs, groups, len(plans)), stats
         return self._launch_packed(plans, budget, log_fn, warmup)(sync_device=True)
 
-    def _launch_packed(self, plans, budget=None, log_fn=None, warmup=0):
+    def _launch_packed(self, plans, budget=None, log_fn=None, warmup=0, *, reserved=None):
         """Queue the final host copy without waiting for it on the serving thread."""
+        with contextlib.ExitStack() as stack:
+            return self._packed_round(plans, budget, log_fn, warmup, stack, reserved)
+
+    def _packed_round(self, plans, budget, log_fn, warmup, stack, reserved):
         budget = budget or self.budget
         self._lend(plans)
-        plans = [_rooted(p) for p in plans]
+        if reserved is None:
+            plans = [_rooted(p) for p in plans]
         for p in plans:
+            if reserved is None:
+                self._check_context(p)
             if p is not None and _blocks(p) and not getattr(self.backbone, _capability(p), False):
                 raise ValueError(f"this backbone does not run attention {p.attention!r}")
             if p is not None and p.branch_media is not None:
@@ -708,20 +877,63 @@ class Engine:
             if p is not None and p.vision is not None and p.positions is None:
                 p.positions, p.offset = self._media_positions(p)
         outputs: list[Any] = [None if p is None else [None] * len(p.suffixes) for p in plans]
-        sessions = self._sessions_for(plans)
-        long = self._long(plans) if self.prefill_chunk and getattr(self.backbone, "chunked_prefill", False) else ()
-        if sessions and self.sessions is not None and self.sessions.store is not None:   # no save of this call evicts what another of its jobs reads
-            self.sessions.pinned.update(id(s["resume"]) for s in sessions.values() if s["resume"] is not None)
+        pool = getattr(self, "state_pool", None) if self.sessions is not None else None
+        ws = getattr(self.backbone, "layer_workspace", None)
+        sessions = self._sessions_for(plans, reserved) if reserved else self._sessions_for(plans)
+        reads = {}
+        if pool and sessions:
+            resumes = [(j, s["resume"], s["start"]) for j, s in sessions.items() if s["resume"] is not None]
+            reads = pool.pin(resumes, stack, reserved.reads if reserved else None)
+        chunkable = getattr(self.backbone, "chunked_prefill", False)
+        if reserved:
+            long = {i: item.request.chunk.chunk_size for i, item in enumerate(reserved.requests)
+                    if item.request.chunk is not None}
+        else:
+            long = dict.fromkeys(self._long(plans), self.prefill_chunk) if chunkable and self.prefill_chunk else {}
+        managed = ws is not None and ws.pool is not None
+        if managed:
+            # Admitted text already has a per-shape limit. A generic one-level
+            # cap would needlessly split exact hits, which use zero levels.
+            if reserved is None or any(not item.request.pooled_text for item in reserved.requests):
+                budget = min(budget, max(1, ws.token_limit(ws.storage.nbytes)))
+
+            # An explicit chunk remains fixed across requests. Cache hits
+            # with at most one chunk left can go straight to the final forward.
+            if reserved is None:
+                long = {i: chunk for i, chunk in long.items()
+                        if not _is_multimodal_plan(plans[i])
+                        and len(plans[i].prefix) - (sessions or {}).get(i, {}).get("start", 0) > chunk}
         slots = getattr(self.backbone, "state_slots", None)   # a recurrent state held per prefix level: at most so many
+        if managed and (bounds := getattr(self, "_pool_plan", None)):
+            slots = bounds.max_levels
         batches = schedule([None if i in long else p for i, p in enumerate(plans)] if long else plans, budget, sessions,
-                           slots)
+                           slots, workspace=ws if managed else None, indexed=bool(pool and managed and ws.packed_inputs),
+                           requests=[item.request for item in reserved.requests] if reserved else ())
+        if sessions and self.sessions.store is not None:   # no save evicts another job's reads
+            self.sessions.pinned.update(id(s["resume"]) for s in sessions.values() if s["resume"] is not None)
         tokens = sum(b.tokens for b in batches) + sum(plans[i].tokens for i in long)
         if log_fn:
             log_fn(f"forward: {len(batches)} micro-batches, {tokens} tokens, budget {budget}")
 
         def launch(mb):
+            with contextlib.ExitStack() as writers:
+                return launch_one(mb, writers)
+
+        def launch_one(mb, writers):
             """Queue a micro-batch on the GPU; its head outputs come back to the host without waiting."""
-            batch = pack([p.job for p in mb.pieces], self.backbone.device)
+            jobs = [piece.job for piece in mb.pieces]
+            maps = mb.maps
+            append_io = getattr(jobs[0].resume, "append_io", None) if len(jobs) == 1 else None
+            direct = pool is not None and all(
+                not job.start or isinstance(job.resume.states[job.start], PrefixCheckpoint) for job in jobs)
+            indexed = pool is not None or append_io is not None
+            inputs = None
+            grouped = self.sessions is not None and self.sessions.store is not None
+            if managed and ws.packed_inputs and (indexed or grouped or not any(j.start or j.marks for j in jobs)):
+                writers.enter_context(ws.borrow(mb.tokens, mb.layout.levels if mb.layout else 1,
+                                                mb.tokens + maps.external if maps.external else 0, index_bytes=maps.nbytes))
+                inputs = ws.input_buffer(mb.tokens * PACKED_INPUT_BYTES)
+            batch = pack(jobs, self.backbone.device, indexed_context=indexed, input_buffer=inputs)
             # Splitting a plan's branches can leave the piece with the save points reading only early layers.
             if batch.marks and FINAL not in batch.reads and self.backbone.num_layers not in batch.reads:
                 batch.marks.clear()
@@ -739,7 +951,27 @@ class Engine:
                     else:
                         batch.saved[j] = {"states": {m: {}}, "kv": rows}
             try:
-                hidden = self.backbone.forward(batch, pad_to=shape)
+                if append_io is not None:
+                    batch.cache["state_io"] = append_io
+                    hidden = self.backbone.forward(batch, pad_to=shape)
+                    batch.saved.clear()  # publish after the outer write guard closes
+                elif pool and batch.ctx is not None:
+                    if inputs is None:
+                        writers.enter_context(ws.batch(batch, direct=direct))
+                    requests = [(j, pos) for j, marks in batch.marks.items() for pos in marks]
+                    local_reads = {e.states[pos]: reads[e.states[pos]] for _, e, pos in batch.resumes} if direct else reads
+                    with pool.prepare(requests, local_reads, writers, resumes=batch.resumes) as io:
+                        batch.cache["state_io"] = io
+                        batch.marks = {j: marks for j, marks in batch.marks.items()
+                                       if any((j, pos) in io.marks for pos in marks)}
+                        if (self.hit_graphs is not None and direct and batch.n_jobs == 1
+                                and batch.n_prefix_tokens == 0 and not batch.marks and batch.n_tokens <= 128
+                                and not batch.vision and batch.media_rows is None and batch.pos3 is None):
+                            hidden = self.hit_graphs.run(self.backbone, batch, io)
+                        else:
+                            hidden = self.backbone.forward(batch, pad_to=shape)
+                else:
+                    hidden = self.backbone.forward(batch, pad_to=shape)
             except BaseException:
                 for saved in batch.saved.values():
                     getattr(saved["kv"], "free", lambda: None)()
@@ -750,6 +982,13 @@ class Engine:
                     if self.sessions.store is not None:   # the tokens it keeps, so an agent's next save replaces it
                         pre = pre[:max(saved["states"])]
                     resume = mb.pieces[j].job.resume   # a chunk's state stands for the entry its plan resumed from
+                    if pool:
+                        # Publish parents first so sibling marks share sealed KV blocks.
+                        for pos, mark in sorted(saved["states"].items()):
+                            self._session_insert(Entry(pre[:pos], {pos: mark}, {}),
+                                                 plan=plans[mb.pieces[j].request],
+                                                 parent=getattr(resume, "origin", resume))
+                        continue
                     self._session_insert(
                         Entry(pre, saved["states"], saved["kv"]),
                         plan=plans[mb.pieces[j].request],
@@ -796,18 +1035,43 @@ class Engine:
             prefix's chunk states are held at a time."""
             yield from batches
             for i in long:
-                s, ran = self._prefill(plans[i], (sessions or {}).get(i))
-                chunks[0] += ran
-                yield from group_pieces(split_plan(i, plans[i], budget, s), budget, slots)
+                session = (sessions or {}).get(i)
+                p = plans[i]
+                if not managed:
+                    # Only backbones without a unified pool use tensor snapshots.
+                    s, ran = self._prefill(p, session)
+                    chunks[0] += ran
+                    yield from group_pieces(split_plan(i, p, budget, s), budget, slots)
+                else:
+                    arena = ws.pool
+                    try:
+                        item = reserved.requests[i] if reserved else None
+                        if item is None:
+                            layout = self._chunk_layout(p, (session or {}).get("start", 0), budget)
+                        else:
+                            layout = item.request.chunk
+                            if layout is None or item.writer is None:
+                                raise RuntimeError("missing private history for planned chunked prefill")
+                        with self._append_prefill(arena, p, session, reads, layout,
+                                                  item.writer if item else None) as (s, ran):
+                            chunks[0] += ran
+                            # Each piece reads the same private checkpoint. Never
+                            # combine them into a multi-job batch with one IO map.
+                            for piece in split_plan(i, p, layout.tail_budget, s):
+                                yield MicroBatch([piece], piece.job.tokens)
+                    except WorkspaceCapacityError:
+                        arena.chunk_rejections += 1
+                        raise
                 s = None   # this prefix's state goes before the next prefix's chunks run
 
         t_start = time.perf_counter()
         step = max(1, (len(batches) + len(long)) // 10)
         done = n = 0
         pending = None
+        batches_iter = work()
         try:
             # the next micro-batch is queued before the last one's outputs are read, so the GPU never waits for the host
-            for mb in work():
+            for mb in batches_iter:
                 item = launch(mb)
                 done += mb.tokens
                 n += 1
@@ -818,6 +1082,9 @@ class Engine:
                 if log_fn and n % step == 0:
                     log_fn(f"forward {n} micro-batches, {(done + chunks[0]) / max(tokens, 1):.0%} of tokens")
         finally:
+            # A failed suffix forward must release its private chunk writer
+            # even while the exception traceback still references this frame.
+            batches_iter.close()
             if self.sessions is not None:
                 self.sessions.unpin()
 
@@ -1055,6 +1322,11 @@ class Engine:
                 continue
             tree.append(p)
             st = int(st)
+            if (getattr(self, "state_pool", None) and 0 < st <= len(p.prefix)
+                    and (st == len(p.prefix) or st % page_size)):
+                tree.pop()
+                alone += p.tokens - st
+                continue
             if st <= 0 or st % page_size or st > len(p.prefix):
                 matches.append((None, 0))
                 most += p.tokens
@@ -1068,7 +1340,7 @@ class Engine:
             return alone + most
         return alone + int(self._plan_tree_round(tree, matches=matches).packed_tokens)
 
-    def _run_tree(self, plans: Sequence[Plan], skip: set) -> dict:
+    def _run_tree(self, plans: Sequence[Plan], skip: set, reserved=None) -> dict:
         """Single-pass breadth-first prefix-tree execution for shared-prefix and multimodal resume rounds.
 
         Active only when --prefix-tree is enabled and the backbone implements `forward_tree`. Runs
@@ -1087,16 +1359,27 @@ class Engine:
         if not cand_idx:
             return {}
 
+        page_size = getattr(self.sessions, "page_size", 64)
+        # Exact hits and partial-page resumes take the packed path separately.
+        # Keep the remaining candidates eligible for intra-round sharing.
+        peeks = {}
+        for i in cand_idx:
+            if not _is_multimodal_plan(plans[i]):
+                req = reserved.requests[i].request if reserved else None
+                if req and req.pooled_text:
+                    peeks[i] = req.mark.position if req.mark else 0
+                else:
+                    peeks[i] = self._session_peek(plans[i])
+        cand_idx = [i for i in cand_idx if not peeks.get(i)
+                    or (peeks[i] < len(plans[i].prefix) and peeks[i] % page_size == 0)]
+        if not cand_idx:
+            return {}
         sub_plans = [plans[i] for i in cand_idx]
         has_multimodal = any(_is_multimodal_plan(p) for p in sub_plans)
-        page_size = getattr(self.sessions, "page_size", 64)
-
         if not has_multimodal:
             if len(cand_idx) < 2:
                 return {}
-            # Pre-check intra-round sharing with read-only _session_peek BEFORE calling _session_match so non-sharing
-            # text rounds never double-count cache hits/misses/saved_tokens or spuriously promote probation entries!
-            peeks = [self._session_peek(p) for p in sub_plans]
+            peeks = [peeks[i] for i in cand_idx]
             tracker = PackedTokenTracker(page_size=page_size)
             raw_after_cache = 0
             for p, st in zip(sub_plans, peeks):
@@ -1126,7 +1409,9 @@ class Engine:
             if p.vision is not None and p.positions is None:
                 p.positions, p.offset = self._media_positions(p)
 
-        matches = [self._session_match(p) for p in sub_plans]
+        matches = [self._planned_match(reserved.requests[i])[:2]
+                   if reserved and reserved.requests[i].request.pooled_text else self._session_match(plans[i])
+                   for i in cand_idx]
 
         # Enforce exact mid-image resume safety: slice cached tail if resident in VisionEmbeddingCache, else roll back
         # to the deepest valid pre-image mark strictly outside all image spans.
@@ -1143,17 +1428,18 @@ class Engine:
             matches = resolved
 
         save_marks = [0] * len(sub_plans)
-        if len(sub_plans) == 1 and has_multimodal:
-            p0, st0 = sub_plans[0], matches[0][1]
-            m0 = self.sessions.mark(len(p0.prefix), st0)
-            if m0 is not None and st0 < m0 < len(p0.prefix):
-                save_marks[0] = m0
-        else:   # each text request's own save point, as the session cache saves it, so the same prefix asked again
-            # resumes there instead of at the shared trunk (the planner splits the request's tail at it)
+        # Pooled text endpoints already exist in the tree. Media and legacy
+        # saves need a page-aligned split inside the request's own tail.
+        terminal = getattr(self.sessions, "final_only", False) and not has_multimodal
+        if not terminal:
+            mark = getattr(self.sessions, "aligned_mark", self.sessions.mark)
             for j, (p, (_, st)) in enumerate(zip(sub_plans, matches)):
-                m = self.sessions.mark(len(p.prefix), st) if p.vision is None else None
-                if m is not None and m >= self.sessions.min_tokens and m % page_size == 0:
-                    save_marks[j] = m
+                if p.vision is not None and len(sub_plans) > 1:
+                    continue
+                m = mark(len(p.prefix), st)
+                if m is not None and st < m < len(p.prefix) and m % page_size == 0:
+                    if m >= self.sessions.min_tokens or (len(sub_plans) == 1 and has_multimodal):
+                        save_marks[j] = m
 
         tree_plan = self._plan_tree_round(sub_plans, matches=matches, save_marks=save_marks)
         if not has_multimodal and tree_plan.packed_tokens >= tree_plan.raw_tokens:
@@ -1167,6 +1453,7 @@ class Engine:
 
         # Pin matched entries during forward and build root-node resume map (including shared cached trunks whose
         # own request_indices is empty because all requests descended into children).
+        state_stack = contextlib.ExitStack()
         self.sessions.pinned.update(id(e) for e, st in matches if e is not None and st > 0)
         try:
             resumes = {}
@@ -1180,13 +1467,22 @@ class Engine:
                         if entry is not None and st == nd.cached_start:
                             resumes[nd.node_id] = (entry, st)
 
-            # Save shared trunks (reached by >= 2 distinct requests) and multimodal prefixes at page-aligned marks.
+            # Save reusable shared trunks and eligible request endpoints.
             save_nodes = []
             save_owners: dict[int, int] = {}
             for nd in tree_plan.nodes:
                 if nd.is_leaf:
                     continue
                 end_pos = nd.pos_start + (nd.stream_hi - nd.stream_lo)
+                if terminal:
+                    # Only request endpoints and actual shared forks are reusable.
+                    if end_pos < self.sessions.min_tokens or nd.stream_hi == nd.stream_lo:
+                        continue
+                    desc = self._tree_descendant_reqs(nd.node_id, tree_plan.nodes)
+                    if desc and (len(desc) >= 2 or nd.request_indices):
+                        save_nodes.append(nd.node_id)
+                        save_owners[nd.node_id] = desc[0]
+                    continue
                 if end_pos < self.sessions.min_tokens or end_pos % page_size != 0:
                     continue
                 desc = self._tree_descendant_reqs(nd.node_id, tree_plan.nodes)
@@ -1229,7 +1525,34 @@ class Engine:
                         fwd_kw["arena"] = self.sessions
                 except (TypeError, ValueError):
                     pass
-                hidden, saved_out = self.backbone.forward_tree(tree_plan, **fwd_kw)
+                pool = getattr(self, "state_pool", None)
+                if pool:
+                    reads = pool.pin(((nid, *pair) for nid, pair in resumes.items()), state_stack,
+                                     reserved.reads if reserved else None)
+                    ws = self.backbone.layer_workspace
+                    index_bytes = tree_map_bytes(tree_plan, save_nodes, pool.rows)
+                    if tree_plan.packed_tokens > ws.token_limit(ws.storage.nbytes - index_bytes, len(tree_plan.nodes)):
+                        return {}  # packed scheduling can split this tree before any writes
+                    state_stack.enter_context(ws.batch(tree_plan, index_bytes=index_bytes))
+                    # The tree fits. Give its unused packed fallback destinations
+                    # back before trying to save any optional tree checkpoints.
+                    if reserved:
+                        for i in cand_idx:
+                            item = reserved.requests[i]
+                            if item.writer is not None:
+                                pool.manager._rollback_unsubmitted(item.writer)
+                                item.writer = None
+                    requests = []
+                    for nid in save_nodes:
+                        nd = tree_plan.nodes[nid]
+                        pos = nd.pos_start + nd.stream_hi - nd.stream_lo
+                        requests.append((nid, pos))
+                    roots = [(nid, *pair) for nid, pair in resumes.items()]
+                    with pool.prepare(requests, reads, state_stack, resumes=roots, tree=tree_plan) as io:
+                        fwd_kw["save_nodes"] = [nid for nid, pos in requests if (nid, pos) in io.marks]
+                        hidden, saved_out = self.backbone.forward_tree(tree_plan, state_io=io, **fwd_kw)
+                else:
+                    hidden, saved_out = self.backbone.forward_tree(tree_plan, **fwd_kw)
                 self.tree_way = "packed"
 
             # Insert saved trunks into RadixKVArena in topological order (ancestors before descendants) so shared
@@ -1313,6 +1636,7 @@ class Engine:
             return out
         finally:
             self.sessions.pinned.clear()
+            state_stack.close()
 
     def _lend(self, plans) -> None:
         """Plans asking about a vLLM request's conversation (`vllm_ref`, formats.next_token) get its keys and values in
@@ -1338,12 +1662,219 @@ class Engine:
         plan = _rooted(plan)
         if self.sessions is None or not self._session_ok(plan):
             return plan.tokens
+        if getattr(self, "state_pool", None) and self.prefill_chunk and not _is_multimodal_plan(plan):
+            mark = self._usable_mark(plan)
+            return plan.tokens - (mark.position if mark else 0)
         return plan.tokens - self._session_peek(plan)
 
     def _long(self, plans) -> frozenset:
         """Indices of the plans whose prefix runs a chunk at a time (`_prefill`)."""
         return frozenset(i for i, p in enumerate(plans)
                          if p is not None and len(p.prefix) > self.prefill_chunk and self._resumable(p))
+
+    def _check_context(self, plan):
+        limit = getattr(self, "_model_context", None)
+        if limit and plan is not None and plan.stream is None and not _is_multimodal_plan(plan):
+            longest = len(plan.prefix) + max(map(len, plan.suffixes), default=0)
+            if longest > limit:
+                raise WorkspaceCapacityError(
+                    f"text path needs {longest} tokens, model context limit {limit}")
+
+    def _chunk_layout(self, plan, start, budget):
+        """The same fixed-size plan drives both online admission and packed execution."""
+        ws = self.backbone.layer_workspace
+        pool = ws.pool
+        n, chunk = len(plan.prefix), self.prefill_chunk
+        private = pool.required(n) - start // pool.rows
+        bounds = getattr(self, "_pool_plan", None)
+        if not start and bounds and n > bounds.max_prefix:
+            raise WorkspaceCapacityError(
+                f"KV/state and workspace for {n} tokens exceed the cold prefix limit "
+                f"{bounds.max_prefix} tokens")
+        index_bytes = chunk_map_bytes(n, pool.rows, chunk) if ws.packed_inputs else 0
+        limit = ws.token_limit(ws.storage.nbytes - index_bytes)
+        if chunk + 2 > limit or private > pool.blocks:
+            raise WorkspaceCapacityError(
+                f"chunked prefill for {n} tokens needs {private} private KV/state blocks plus "
+                f"a {chunk}-token workspace, pool limit {pool.blocks} blocks")
+        if max(map(len, plan.suffixes)) > limit:
+            raise WorkspaceCapacityError(f"branch exceeds chunked prefill workspace token limit {limit}")
+        tail_budget = min(budget, limit)
+        last = (n - 1) // chunk * chunk
+        tail = n - last + sum(map(len, plan.suffixes))
+        if tail > tail_budget:
+            # Finish the prefix once, then share its read-only history across suffix batches.
+            last = n
+            tail = max(piece.job.tokens for piece in split_plan(0, plan, tail_budget, {"start": n}))
+        peak = max(chunk + 2, tail)
+        return ChunkLayout(chunk, last, tail_budget, peak, private, index_bytes)
+
+    def _can_extend(self, mark, n):
+        # A pinned source needs a separate GDN state and partial KV page.
+        # If that would make an otherwise valid request impossible, run it cold.
+        pool = mark.pool
+        private = pool.required(n) - mark.position // pool.rows
+        return len(set(mark.blocks)) + private <= pool.blocks
+
+    def _usable_mark(self, plan):
+        mark = self.sessions.peek_state(getattr(plan, "_radix_tokens", plan.prefix),
+                                        precomputed_hashes=getattr(plan, "_radix_hashes", None))
+        n = len(plan.prefix)
+        if (mark is not None and self.prefill_chunk and getattr(self.backbone, "chunked_prefill", False)
+                and n - mark.position > self.prefill_chunk and not self._can_extend(mark, n)):
+            return None
+        return mark
+
+    def admit_round(self, plans):
+        """Read-only compatibility query. Zero means wait for a release."""
+        return self.plan_round(plans).count
+
+    def plan_round(self, plans):
+        """Plan the runnable queue prefix once, preserving the original output mapping."""
+        pool = getattr(self, "runtime_pool", None)
+        if pool is None:
+            return ExecutionPlan(len(plans), tuple(RequestPlan(p) for p in plans))
+        if len(plans) > 1 and self.sessions is None and all(p.stream is None for p in plans):
+            from .merge import group
+
+            groups = self._worth_merging(group(plans), plans)
+            if len(groups) < len(plans):
+                try:
+                    requests = tuple(self._plan_requests([p for p, _ in groups], pool))
+                    if len(requests) == len(groups):
+                        return ExecutionPlan(len(plans), requests, (groups, len(plans)))
+                except WorkspaceCapacityError:
+                    pass  # A later merged branch may not fit. Try the original queue in order.
+        requests = tuple(self._plan_requests(plans, pool))
+        return ExecutionPlan(len(requests), requests)
+
+    def _plan_requests(self, plans, pool):
+        ws = self.backbone.layer_workspace
+        planner = PackedPlanner(ws)
+        room = RoundCapacity(pool)
+        bounds = getattr(self, "_pool_plan", None)
+        tokens = slots = 0
+        maps = PackedMaps()
+        for i, raw in enumerate(plans):
+            try:
+                p = _rooted(raw)
+                self._check_context(p)
+                if p.stream is not None or _is_multimodal_plan(p) or not self._resumable(p):
+                    yield RequestPlan(p)
+                    continue
+                if self.sessions is not None and getattr(pool, "store", None) is not None:
+                    # Pin every admitted reader before graph or packed writes.
+                    start, node = self.sessions.peek_grouped(
+                        getattr(p, "_radix_tokens", p.prefix), getattr(p, "_radix_hashes", None))
+                    limit = ws.token_limit(ws.storage.nbytes)
+                    if len(p.prefix) - start + max(map(len, p.suffixes)) > limit:
+                        raise WorkspaceCapacityError(f"request exceeds the {limit}-token workspace")
+                    tokens += p.tokens - start
+                    if i and tokens > min(self.budget, limit):
+                        return
+                    yield RequestPlan(p, kv_node=node)
+                    continue
+                mark = self._usable_mark(p) if self.sessions is not None else None
+                n = len(p.prefix)
+                start = mark.position if mark is not None else 0
+                branch = max(map(len, p.suffixes))
+                # Plan mandatory reads first. Optional writes are priced only at packing.
+                single = (PackedMaps.prefix(n, start, (), pool.rows)
+                          if ws.packed_inputs and self.sessions is not None else PackedMaps())
+                packed = planner.layout(p.tokens - start, int(start < n), single)
+                single_limit = packed.limit
+                chunked = (self.prefill_chunk and getattr(self.backbone, "chunked_prefill", False)
+                           and n - start > self.prefill_chunk)
+                if chunked or n - start + branch > single_limit:
+                    # A captured flat graph owns its workspace independently.
+                    graphs = getattr(self, "_diagnostic_graphs", None)
+                    if graphs is not None and hasattr(graphs, "flat_shape"):
+                        item = self._flat_item(p, graphs)
+                        if item is not None:
+                            shape = graphs.flat_shape([item])
+                            kind = "flatw" if graphs.whole(item) else "flat"
+                            if (kind, shape) in graphs.graphs:
+                                yield RequestPlan(p)
+                                continue
+                if chunked:
+                    layout = self._chunk_layout(p, start, self.budget)
+                    if not room.add(mark, layout.private_blocks):
+                        return
+                    yield RequestPlan(p, mark, chunk=layout)
+                    continue
+
+                if n - start + branch > single_limit:
+                    raise WorkspaceCapacityError(
+                        f"request needs {n-start+branch} tokens, workspace limit {single_limit}")
+                if mark is not None and not room.add(mark, 0):
+                    return
+                tokens += packed.tokens
+                slots += packed.levels
+                maps += packed.maps
+                cumulative = packed if tokens == packed.tokens else planner.layout(tokens, slots, maps)
+                if self.sessions is None:
+                    full = ((bounds and slots > bounds.max_levels)
+                            or tokens > min(self.budget, cumulative.limit))
+                else:
+                    full = maps.needed and tokens > cumulative.limit
+                if full and i:
+                    return
+                yield RequestPlan(p, mark, packed=packed, cumulative=cumulative)
+                if full:  # Split one request's suffixes across microbatches.
+                    return
+            except (WorkspaceCapacityError, ValueError):
+                if i:
+                    return
+                raise
+
+    @contextlib.contextmanager
+    def _append_prefill(self, pool, plan, session, reads, layout, writer=None):
+        """Hold one private destination across all chunks and the actual
+        suffix forward. Publish only after the last write guard closes."""
+        n = len(plan.prefix)
+        session = session or {"start": 0, "resume": None, "marks": ()}
+        at = session["start"]
+        origin = entry = session["resume"]
+        previous = entry.states[at] if at else None
+        resumes = [(0, entry, at)] if at else ()
+        ran = 0
+        chunk, last = layout.chunk_size, layout.last
+        with contextlib.ExitStack() as active:
+            # Keep the same workspace for every chunk and suffix of this request.
+            ws = self.backbone.layer_workspace
+            active.enter_context(ws.borrow(layout.workspace_tokens, 1, index_bytes=layout.index_bytes))
+            with pool.prepare([(0, n)], reads, active, resumes=resumes, required=True, reserved=writer) as owner:
+                mark = owner.marks[0, n][0]
+                owner.accumulator = ws.accumulator
+                while at < last:
+                    end = min(last, (at // chunk + 1) * chunk)
+                    # Keep the same projection shape as the dense reference,
+                    # but both discarded rows live in the dummy branch.
+                    job = Job(plan.prefix[:end], [[plan.prefix[min(end, n - 1)]] * 2], [(Read(None),)],
+                              start=at, resume=entry, marks=(end,))
+                    inputs = ws.input_buffer(job.tokens * PACKED_INPUT_BYTES)
+                    batch = pack([job], self.backbone.device, indexed_context=True, input_buffer=inputs)
+                    with owner.append(mark, previous, end) as (io, view):
+                        batch.cache["state_io"] = io
+                        with ws.batch(batch, direct=True):
+                            self.backbone.forward(batch)
+                    pool.chunk_tokens += end - at
+                    ran += job.tokens
+                    at, previous = end, view
+                    entry = Entry((), {end: view}, {})
+                if at == n:
+                    # The write guard stays live until every suffix batch has
+                    # finished using this unpublished mark.
+                    with pool.prepare((), {mark: mark._writer}, active) as io:
+                        entry = Entry((), {n: mark}, {})
+                        entry.append_io = io
+                        yield {"start": n, "resume": entry, "marks": ()}, ran
+                else:
+                    with owner.append(mark, previous, n) as (io, _):
+                        entry.append_io = io
+                        yield {"start": at, "resume": entry, "marks": (n,)}, ran
+            if n in session["marks"]:
+                self._session_insert(Entry(plan.prefix, {n: mark}, {}), plan=plan, parent=origin)
 
     def _prefill(self, p, session: dict | None) -> tuple[dict | None, int]:
         """A long prefix a chunk at a time (`prefill_chunk` tokens): computed up to its last chunk boundary one chunk
@@ -1507,19 +2038,65 @@ class Engine:
         except Exception as exc:   # this part's error
             return exc, "packed" if res is None else "graph"
 
-    def _sessions_for(self, plans) -> dict | None:
+    def _planned_match(self, item):
+        """Account for a lookup once, including a tree that falls back to packed."""
+        if item.match is None:
+            p, mark = item.request.plan, item.request.mark
+            entry, start, fork = self.sessions.match_boundary(
+                getattr(p, "_radix_tokens", p.prefix), precomputed_hashes=getattr(p, "_radix_hashes", None))
+            # Cold replanning or another path in this round may have changed
+            # the deepest match. Use exactly the checkpoint we already own.
+            if (entry.states[start] if start else None) is not mark:
+                pos = mark.position if mark else 0
+                self.sessions.saved_tokens += pos - start
+                entry = Entry(p.prefix[:pos], {pos: mark}, {}) if pos else None
+                start = pos
+            item.match = entry, start, 0 if self.prefill_chunk else fork
+        return item.match
+
+    def _sessions_for(self, plans, reserved=None) -> dict | None:
         """Per plan index: where its prefix resumes from and where to save states (text-only packed sessions)."""
         if self.sessions is None:
             return None
         out = {}
+        pending = set()
         for i, p in enumerate(plans):
             if p is None or _is_multimodal_plan(p) or not self._session_ok(p):
                 continue
-            entry, start = self._session_match(p)
+            fork = 0
+            if reserved and reserved.requests[i].request.pooled_text:
+                entry, start, fork = self._planned_match(reserved.requests[i])
+            elif getattr(self, "state_pool", None) and not self.prefill_chunk:
+                entry, start, fork = self.sessions.match_boundary(
+                    getattr(p, "_radix_tokens", p.prefix),
+                    precomputed_hashes=getattr(p, "_radix_hashes", None))
+            else:
+                entry, start = self._session_match(p)
+                if (start and getattr(self, "state_pool", None) and self.prefill_chunk
+                        and len(p.prefix) - start > self.prefill_chunk
+                        and not self._can_extend(entry.states[start], len(p.prefix))):
+                    # The lookup succeeded, but a cold prefill reuses no tokens.
+                    self.sessions.saved_tokens -= start
+                    entry, start = None, 0
             # A saved prefix can be reused by deeper reads. Only save it if this plan computes every layer.
             full = any(r.layer is FINAL or r.layer == self.backbone.num_layers
                        for b in range(len(p.suffixes)) for r in p.branch_reads(b))
             marks = self.sessions.marks(len(p.prefix), start) if full else ()
+            if marks and len(plans) > 1 and getattr(self.sessions, "final_only", False):
+                key = tuple(p.prefix)
+                if key in pending:
+                    marks = ()
+                else:
+                    pending.add(key)
+            if (marks and start < fork < len(p.prefix) and fork >= self.sessions.min_tokens
+                    and (fork - start) % BLOCK == 0):
+                # A previous request matched these pages but did not leave
+                # a GDN checkpoint there. Learn the fork during this forward.
+                key = tuple(p.prefix[:fork])
+                # schedule() prices optional marks together with the actual KV tables.
+                if key not in pending:
+                    pending.add(key)
+                    marks = (fork, *marks)
             if start or marks:
                 out[i] = {"start": start, "resume": entry, "marks": marks}
         return out
@@ -1529,6 +2106,8 @@ class Engine:
         such as the prefix tree's vision embeddings): /flush_cache, for when no request is in flight."""
         if self.sessions is not None:
             self.sessions.clear()
+        if getattr(self, "state_pool", None) or getattr(self, "runtime_pool", None):
+            self.memory_manager.collect()
         if self.streams is not None:
             self.streams.clear()
         for keeper in (self.backbone, getattr(self, "format", None)):   # the format's own: pictures its planners keep
@@ -1537,7 +2116,7 @@ class Engine:
                 flush()
 
     def _auto_cache(self) -> int:
-        """The "auto" session cache's bytes, held at once (`session.reserve`), and said in the log."""
+        """Size external backends without a managed workspace specification."""
         dev = self.backbone.device
         if torch.device(dev).type != "cuda":
             return 0
@@ -1546,15 +2125,33 @@ class Engine:
         n = auto_bytes(free, total, torch.cuda.memory_reserved(dev), torch.cuda.memory_allocated(dev),
                        torch.cuda.max_memory_allocated(dev))
         log.info("session cache %.2f GiB (auto)%s", n / 2 ** 30, "" if n else ": too little memory left, so it saves nothing")
-        if n and hasattr(self.backbone, "kv_arena"):
+        if n and self._has_kv_store():
+            from .memory.kv_arena import PAGE
+
+            spec = getattr(self, "_memory_spec", None)
+            if spec is not None and spec.paged and n < PAGE * spec.row_bytes:
+                return 0
             return self._attach_store(n)
         reserve(n, dev)
         return n
 
+    def _has_kv_store(self):
+        spec = getattr(self, "_memory_spec", None)
+        return (spec is not None and spec.paged) or hasattr(self.backbone, "kv_arena")
+
     def _attach_store(self, nbytes: int) -> int:
         """The session cache's store in `nbytes` (a backbone whose saved state is its keys and values alone: the
         entries keep rows of it, and its graphs read and write them in place). Returns the budget it gives."""
-        store = self.backbone.kv_arena(nbytes)
+        from .memory.kv_arena import KVArena
+
+        spec = getattr(self, "_memory_spec", None)
+        if spec is not None and spec.paged:
+            store = KVArena.from_spec(spec, nbytes, self.backbone.device)
+        else:  # external backbones with the older store factory
+            store = self.backbone.kv_arena(nbytes)
+        return self._bind_store(store)
+
+    def _bind_store(self, store):
         self.sessions.attach(store)
         graphs = getattr(self.backbone, "request_graphs", lambda: None)()
         if graphs is not None and hasattr(graphs, "set_store"):
@@ -1902,6 +2499,7 @@ class Engine:
                         continue
                     p = plans[i]
                     self.sessions.hits += 1
+                    self.sessions.queried_tokens += len(p.prefix)
                     self.sessions.saved_tokens += n
                     items[i] = (p.prefix, p.suffixes, entry, n, self.sessions.mark(len(p.prefix), n))
                 self._sflat_rounds(graphs, plans, items, out, trunks)
@@ -1956,7 +2554,7 @@ class Engine:
         return outs, paths
 
     @_holding()
-    def forward_launch(self, plans: Sequence[Plan], mode: str = "graphs"):
+    def forward_launch(self, plans: Sequence[Plan], mode: str = "graphs", *, reserved=None):
         """The first half of `forward`: the round's graphs are queued on the GPU and their head outputs start coming
         back to the host, without waiting (plans that do not fit the graphs are computed here, packed). The online
         batcher queues the next round before collecting this one, so the GPU does not wait for the host. In "batch",
@@ -1970,17 +2568,25 @@ class Engine:
             live[i], ways[i] = got, way   # an error is this request's, not its round's
         if live:
             rest = [i for i in range(len(plans)) if i not in live]
-            return _Live(live, rest, self.forward_launch([plans[i] for i in rest], mode) if rest else None, len(plans),
-                         ways)
+            tail = self.forward_launch([plans[i] for i in rest], mode,
+                                       reserved=reserved.select(rest) if reserved else None) if rest else None
+            return _Live(live, rest, tail, len(plans), ways)
+        if reserved is None:
+            for plan in plans:
+                self._check_context(plan)
         self._lend(plans)
         merged = None
-        if mode == "batch" and self.sessions is None and sum(p is not None for p in plans) > 1:
+        if reserved is not None:
+            merged = reserved.merged
+            plans = [item.request.plan for item in reserved.requests]
+        elif mode == "batch" and self.sessions is None and sum(p is not None for p in plans) > 1:
             from .merge import group
 
             groups = self._worth_merging(group(plans), plans)
             if any(len(parts) > 1 for _, parts in groups):
                 merged, plans = (groups, len(plans)), [g for g, _ in groups]
-        plans = [_rooted(p) for p in plans]
+        if reserved is None:
+            plans = [_rooted(p) for p in plans]
         outs: list[Any] = [None] * len(plans)
         paths = ["packed"] * len(plans)
         rest = list(range(len(plans)))
@@ -1990,7 +2596,7 @@ class Engine:
             batched, packed_trees = {}, set()   # plans a tree round ran outside its graphs
             if mode == "batch" and self._supports_tree_forward:
                 self.tree_way = None
-                tree = self._run_tree(plans, skip=set())
+                tree = self._run_tree(plans, skip=set(), reserved=reserved)
                 batched.update(tree)
                 if self.tree_way != "graph":
                     packed_trees.update(tree)
@@ -2025,7 +2631,8 @@ class Engine:
         elif rest:
             before = self._inside_counts()
             if mode == "batch" and self.platform is None:
-                finish = self._launch_packed([plans[i] for i in rest])
+                finish = self._launch_packed([plans[i] for i in rest],
+                                             reserved=reserved.select(rest) if reserved else None)
                 path = self._inside_path(before)
                 for i in rest:
                     paths[i] = path

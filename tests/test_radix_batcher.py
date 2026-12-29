@@ -131,3 +131,16 @@ def test_radix_batcher_cuts_a_shared_round_where_the_plan_fits():
     assert caps and set(caps) == {16384} and len(taken) == 3 and len(rb._waiting) == 5
 
 # SPDX-License-Identifier: Apache-2.0
+
+
+def test_pooled_round_does_not_cap_logical_context_by_physical_rows():
+    plans = _make_shared_rubric_plans(8)
+    rb = _rb_with_engine(plans, lambda plans, starts, cap: sum(p.tokens-s for p, s in zip(plans, starts)))
+    # 42,880 logical tokens exceed both the batch budget and 9,000 physical
+    # rows. The shared 4,096-token trunk leaves only 10,112 new tokens.
+    rb.engine.state_pool = types.SimpleNamespace(blocks=100, rows=90)
+    rb.engine.backbone = types.SimpleNamespace(layer_workspace=types.SimpleNamespace(
+        storage=types.SimpleNamespace(nbytes=100000), token_limit=lambda capacity, slots: 16384))
+    for item in rb._waiting:
+        item.cost -= 4096
+    assert len(rb._take_ordered(False)) == 8

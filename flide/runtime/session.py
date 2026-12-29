@@ -1,4 +1,6 @@
-"""Session cache: saved backbone states at token positions of earlier prefixes.
+"""Session cache for backbones using tensor snapshots or a KV-only arena.
+
+Unified prefix caching uses RadixKVArena. This module also provides stream storage and budget helpers.
 
 An agent asks about a growing state step after step, so most of each prefix is the previous step's prefix.
 After a forward, a job's state is saved at a few positions of its prefix (marks): the last stride multiple a
@@ -109,7 +111,7 @@ class SessionCache:
         self.positions: dict[int, int] = {}
         self.used = 0
         self._next = 0
-        self.hits = self.misses = self.saved_tokens = 0
+        self.hits = self.misses = self.queried_tokens = self.saved_tokens = 0
         self.evictions = self.replaced = 0
         self.probation: set[int] = set()   # entries no request has hit yet
         self.pbytes = 0                    # bytes the probation entries hold
@@ -132,6 +134,8 @@ class SessionCache:
         """Rows of the store for a state about to be saved (kind -> count), as ArenaRows, evicting what it needs room
         from (probation first, least recently used first) but no entry in `keep` or `pinned`; None when it does not
         fit even then."""
+        if hasattr(self.store, "fits") and not self.store.fits(need):
+            return None
         skip = self.pinned | {id(e) for e in keep if e is not None}
         while True:
             rows = self.store.alloc(need)
@@ -174,10 +178,10 @@ class SessionCache:
         return tuple(out)
 
     def match(self, tokens) -> tuple[Entry | None, int]:
-        """The entry and position to resume `tokens` (a prefix) from: the furthest saved position, at most one
-        token before the end, whose tokens all match."""
+        """Resume at the longest matching checkpoint strictly before the end of the prefix."""
         self.clock += 1
         eid, pos = self._find(tokens)
+        self.queried_tokens += len(tokens)
         if eid is None:
             self.misses += 1
             return None, 0
@@ -296,7 +300,7 @@ class SessionCache:
             self.probation.add(oldest)
             self.pbytes += self.entries[oldest].bytes
 
-    def _victim(self, probation_only: bool = False, skip=frozenset()) -> int:
+    def _victim(self, probation_only: bool = False, skip=frozenset()) -> int | None:
         """The entry to evict: the least recently used one in probation, else the least recently used overall;
         entries whose id is in `skip` stay."""
         for eid, e in self.entries.items():
@@ -367,7 +371,8 @@ class SessionCache:
     def stats(self) -> dict:
         return {"entries": len(self.entries), "bytes": self.used, "probation": len(self.probation),
                 "protected": len(self.entries) - len(self.probation), "hits": self.hits, "misses": self.misses,
-                "saved_tokens": self.saved_tokens, "evictions": self.evictions, "replaced": self.replaced,
+                "queried_tokens": self.queried_tokens, "saved_tokens": self.saved_tokens,
+                "evictions": self.evictions, "replaced": self.replaced,
                 "returning": self.returning}
 
 

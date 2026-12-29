@@ -2,7 +2,7 @@
 
 ## 复现
 
-在独立的单副本服务上执行。以下命令开启 Prefix Tree 和 CUDA Graph。给服务命令加上 `--no-cuda-graphs` 可测 eager，去掉 `--prefix-tree` 可测普通 SessionCache。
+在独立的单副本服务上执行。单卡 CUDA Qwen3.5 使用统一显存池。保留相同的 `--session-cache-gb` 预算，分别开启和关闭 `--prefix-tree` 可比较跨请求缓存。要隔离 CUDA Graph 影响，两组都加 `--no-cuda-graphs`。复现历史图模式基线需要使用当时的版本。
 
 ```bash
 FLIDE_MEMORY_PROFILE=1 python -m flide.cli serve \

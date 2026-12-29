@@ -3,7 +3,7 @@ saved keys and values in (`KVArena`, `ArenaRows`). The session cache (runtime/se
 hookup (integrations/vllm_kv.py) share them."""
 from __future__ import annotations
 
-import math
+from .runtime.memory.kv_arena import PAGE, KVArena  # noqa: F401 (public store interface)
 
 
 def _bytes(x) -> int:
@@ -14,57 +14,6 @@ def _bytes(x) -> int:
     if isinstance(x, (list, tuple)):
         return sum(_bytes(v) for v in x)
     return x.numel() * x.element_size() if hasattr(x, "numel") else 0
-
-
-PAGE = 64   # rows a KVArena hands out at a time
-
-
-class KVArena:
-    """Saved keys and values of a backbone whose state is its attention keys alone (gemma4), in one block of device
-    memory the session cache holds whole. Per layer kind ("full", "sliding") a pool of rows, one row holding one
-    position's keys and values in every layer of that kind, handed out in pages of PAGE rows. An entry keeps row
-    indices, so the CUDA graphs read and write saved positions in place, and nothing is allocated per request. One more
-    page per pool takes the writes of padding."""
-
-    def __init__(self, layers: dict, nbytes: int, device, dtype, shares: dict):
-        """`layers`: layer index -> (kind, key row shape, value row shape); `shares`: kind -> fraction of `nbytes`."""
-        import torch
-
-        self.device = torch.device(device)
-        self.kind = {i: k for i, (k, _, _) in layers.items()}
-        elem = torch.empty(0, dtype=dtype).element_size()
-        self.row_bytes: dict[str, int] = {}
-        for k, ks, vs in layers.values():
-            self.row_bytes[k] = self.row_bytes.get(k, 0) + (math.prod(ks) + math.prod(vs)) * elem
-        self.pages = {k: max(0, int(nbytes * shares.get(k, 0.0)) // (b * PAGE)) for k, b in self.row_bytes.items()}
-        self.K, self.V = {}, {}
-        for i, (k, ks, vs) in layers.items():
-            n = (self.pages[k] + 1) * PAGE
-            self.K[i] = torch.zeros((n,) + tuple(ks), device=self.device, dtype=dtype)
-            self.V[i] = torch.zeros((n,) + tuple(vs), device=self.device, dtype=dtype)
-        self.free_pages = {k: list(range(n - 1, -1, -1)) for k, n in self.pages.items()}
-        self.capacity = sum(n * PAGE * self.row_bytes[k] for k, n in self.pages.items())
-
-    def dump(self, kind: str) -> int:
-        """The first row of the pool's padding page."""
-        return self.pages[kind] * PAGE
-
-    def alloc(self, need: dict):
-        """Rows for `need` (kind -> count) in position order, or None when a pool has too few free pages."""
-        import numpy as np
-
-        want = {k: -(-n // PAGE) for k, n in need.items()}
-        if any(len(self.free_pages[k]) < p for k, p in want.items()):
-            return None
-        out = {}
-        for k, n in need.items():
-            pages = np.array([self.free_pages[k].pop() for _ in range(want[k])], np.int64)
-            out[k] = (pages[:, None] * PAGE + np.arange(PAGE)).reshape(-1)[:n]
-        return out
-
-    def free(self, rows: dict) -> None:
-        for k, r in rows.items():
-            self.free_pages[k].extend(sorted(set((r // PAGE).tolist()), reverse=True))
 
 
 class ArenaRows:

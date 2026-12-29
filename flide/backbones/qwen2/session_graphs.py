@@ -109,7 +109,7 @@ class SessionGraphs:
                     return None
                 keep = [item[2] for item in items]
                 for pre, _, _, start, mark in items:
-                    rows = self.cache.reserve({"full": mark}, keep=keep) if mark and start < mark < len(pre) else None
+                    rows = self.cache.reserve({"full": mark}, keep=keep) if mark and start < mark <= len(pre) else None
                     saves.append((mark, rows))
                 n = self._stage(items, saves, *shape)
                 graph, output = captured

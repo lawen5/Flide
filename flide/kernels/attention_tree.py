@@ -65,7 +65,7 @@ if triton is not None:
     @triton.jit
     def _attend_span_paged_tiled(
         acc, m_i, l_i, q, qlo, qhi, mq, K_pool, V_pool, PAGE_TABLE, PT_LEN, MAX_POOL_PAGES,
-        hk, scale_log2, sk_t, sk_h, sv_t, sv_h,
+        hk, scale_log2, sk_b, sk_t, sk_h, sv_b, sv_t, sv_h,
         PAGE_SIZE: tl.constexpr, D: tl.constexpr, BLOCK_N: tl.constexpr,
     ):
         """Online softmax over paged Span 0 with strict page-table & pool bounds clamping (main's masked arithmetic)."""
@@ -76,7 +76,10 @@ if triton is not None:
         offs_n_base = tl.arange(0, BLOCK_N)
         for start in range(tile_lo, tile_hi, BLOCK_N):
             offs_n = start + offs_n_base
-            mk = offs_n < tile_hi
+            # A tile can straddle roots. Never read unused tails between
+            # roots, since an uninitialized NaN in V survives a zero weight.
+            visible = (offs_n[None, :] >= qlo[:, None]) & (offs_n[None, :] < qhi[:, None])
+            mk = tl.max((visible & mq[:, None]).to(tl.int32), axis=0) != 0
             safe_kn = tl.where(mk, tl.maximum(offs_n, 0), 0)
             log_pg = safe_kn // PAGE_SIZE
             in_pg = safe_kn % PAGE_SIZE
@@ -84,21 +87,22 @@ if triton is not None:
             phys_pg = tl.load(PAGE_TABLE + tl.where(pt_ok, log_pg, 0), mask=pt_ok, other=0)
             phys_ok = pt_ok & (phys_pg >= 0) & (phys_pg < MAX_POOL_PAGES)
             safe_pg = tl.where(phys_ok, phys_pg, 0)
-            phys_row = safe_pg.to(tl.int64) * PAGE_SIZE + tl.where(phys_ok, in_pg, 0).to(tl.int64)
+            block = safe_pg.to(tl.int64)
+            row = tl.where(phys_ok, in_pg, 0).to(tl.int64)
             k = tl.load(
-                K_pool + phys_row[:, None] * sk_t + hk * sk_h + offs_d[None, :],
+                K_pool + (block * sk_b + row * sk_t)[:, None] + hk * sk_h + offs_d[None, :],
                 mask=phys_ok[:, None],
                 other=0.0,
             )
             s = tl.dot(q, tl.trans(k)) * scale_log2
-            vis = (offs_n[None, :] >= qlo[:, None]) & (offs_n[None, :] < qhi[:, None]) & phys_ok[None, :]
+            vis = visible & phys_ok[None, :]
             m_new = tl.maximum(m_i, tl.max(tl.where(vis, s, float("-inf")), 1))
             m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
             p = tl.where(vis, tl.exp2(s - m_safe[:, None]), 0.0)
             alpha = tl.exp2(m_i - m_safe)
             l_i = l_i * alpha + tl.sum(p, 1)
             v = tl.load(
-                V_pool + phys_row[:, None] * sv_t + hk * sv_h + offs_d[None, :],
+                V_pool + (block * sv_b + row * sv_t)[:, None] + hk * sv_h + offs_d[None, :],
                 mask=phys_ok[:, None],
                 other=0.0,
             )
@@ -110,7 +114,7 @@ if triton is not None:
     def _attention_tree_tiled(
         Q, K_live, V_live, K_pool, V_pool, PAGE_TABLE, RANGES, O,
         scale_log2, T, PT_LEN, MAX_POOL_PAGES,
-        sq_t, sq_h, skl_t, skl_h, svl_t, svl_h, skp_t, skp_h, svp_t, svp_h, so_t, so_h,
+        sq_t, sq_h, skl_t, skl_h, svl_t, svl_h, skp_b, skp_t, skp_h, svp_b, svp_t, svp_h, so_t, so_h,
         G: tl.constexpr, D: tl.constexpr, PAGE_SIZE: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
         SPAN0_PAGED: tl.constexpr, HAS_SPAN3: tl.constexpr, HAS_SPAN4: tl.constexpr,
@@ -145,7 +149,7 @@ if triton is not None:
         if SPAN0_PAGED:
             acc, m_i, l_i = _attend_span_paged_tiled(
                 acc, m_i, l_i, q, lo0, hi0, mq, K_pool, V_pool, PAGE_TABLE, PT_LEN, MAX_POOL_PAGES,
-                hk, scale_log2, skp_t, skp_h, svp_t, svp_h,
+                hk, scale_log2, skp_b, skp_t, skp_h, svp_b, svp_t, svp_h,
                 PAGE_SIZE=PAGE_SIZE, D=D, BLOCK_N=BLOCK_N,
             )
         else:
@@ -199,7 +203,9 @@ def attention_tree_ref(
     out = torch.zeros(q.shape, dtype=q.dtype, device=q.device)
     ranges_cpu = key_ranges.detach().cpu().numpy()
     pt_cpu = page_table.detach().cpu() if page_table is not None else None
-    max_pool_pages = (k_pool.shape[0] // page_size) if span0_paged else 0
+    max_pool_pages = 0
+    if span0_paged:
+        max_pool_pages = k_pool.shape[0] if k_pool.ndim == 4 else k_pool.shape[0] // page_size
 
     for t in range(T):
         k_chunks = []
@@ -225,9 +231,14 @@ def attention_tree_ref(
                     phys_pg = phys_pg[pok]
                 if log_pos.numel() == 0:
                     continue
-                phys_rows = (phys_pg * page_size + (log_pos % page_size)).to(k_pool.device)
-                k_chunks.append(k_pool.index_select(0, phys_rows))
-                v_chunks.append(v_pool.index_select(0, phys_rows))
+                if k_pool.ndim == 4:
+                    idx = (phys_pg.to(k_pool.device), (log_pos % page_size).to(k_pool.device))
+                    k_chunks.append(k_pool[idx])
+                    v_chunks.append(v_pool[idx])
+                else:
+                    phys_rows = (phys_pg * page_size + (log_pos % page_size)).to(k_pool.device)
+                    k_chunks.append(k_pool.index_select(0, phys_rows))
+                    v_chunks.append(v_pool.index_select(0, phys_rows))
             else:
                 k_chunks.append(k_live[lo:hi])
                 v_chunks.append(v_live[lo:hi])
@@ -256,6 +267,7 @@ def attention_tree(
     v_pool: torch.Tensor | None = None,
     page_table: torch.Tensor | None = None,
     page_size: int = PAGE,
+    scratch=torch,
 ) -> torch.Tensor:
     """3/4/5-span paged/live attention dispatcher: TensorCore-tiled Triton on CUDA, exact reference elsewhere."""
     T, H_q, D = q.shape
@@ -285,12 +297,19 @@ def attention_tree(
             else torch.empty(1, dtype=torch.int32, device=q_c.device)
         )
         pt_len = int(pt.numel()) if span0_paged else 0
-        max_pool_pages = int(kp_c.shape[0] // page_size) if span0_paged else 0
+        if span0_paged and kp_c.ndim == 4:
+            if kp_c.shape != vp_c.shape or kp_c.shape[1] != page_size:
+                raise ValueError("KV pool shape disagrees with the physical page size")
+            max_pool_pages = kp_c.shape[0]
+            sk_b, sv_b = kp_c.stride(0), vp_c.stride(0)
+        else:
+            max_pool_pages = kp_c.shape[0] // page_size if span0_paged else 0
+            sk_b, sv_b = kp_c.stride(0) * page_size, vp_c.stride(0) * page_size
         ranges_c = key_ranges.contiguous().to(dtype=torch.int32, device=q_c.device)
         if ranges_c.shape[0] < 10:   # a 3- or 4-span plan runs as 5 spans, the others empty (no keys: the same bits), so
             # the kernel has the one form the graphs run, and a round no graph takes compiles nothing new
             ranges_c = torch.cat([ranges_c, ranges_c.new_zeros((10 - ranges_c.shape[0], T))])
-        o = torch.empty(q_c.shape, dtype=q_c.dtype, device=q_c.device)
+        o = scratch.empty(*q_c.shape, dtype=q_c.dtype, device=q_c.device)
         scale_log2 = float(scale) * (1.0 / math.log(2.0))
         cfg = _config(q_c.device, q_c.dtype, D)   # main's tiles for this card, dtype and head size
         has_span3 = ranges_c.shape[0] >= 8
@@ -301,8 +320,8 @@ def attention_tree(
             q_c.stride(0), q_c.stride(1),
             kl_c.stride(0), kl_c.stride(1),
             vl_c.stride(0), vl_c.stride(1),
-            kp_c.stride(0), kp_c.stride(1),
-            vp_c.stride(0), vp_c.stride(1),
+            sk_b, kp_c.stride(-3), kp_c.stride(-2),
+            sv_b, vp_c.stride(-3), vp_c.stride(-2),
             o.stride(0), o.stride(1),
             G=H_q // H_kv, D=D, PAGE_SIZE=page_size,
             BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"],

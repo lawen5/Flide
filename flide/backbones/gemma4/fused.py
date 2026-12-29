@@ -141,7 +141,8 @@ class FusedDecoder:
         p = pw.rms_norm(p.view(-1, n), norm.weight, norm_eps(norm), offset=False).view(T, -1, n)
         return (p + ids) * lm.per_layer_input_scale
 
-    def __call__(self, emb, llm, pos, masks, top: int | None = None, reads: dict | None = None, rows=None):
+    def __call__(self, emb, llm, pos, masks, top: int | None = None, reads: dict | None = None, rows=None,
+                 workspace=None):
         """Hidden states after `top` layers (all by default) of the stream emb [T, hidden] (raw ids llm, positions
         pos, the packed metadata per layer type in `masks`), before the final norm; `reads` {layer: rows} collects
         the residual stream after those layers (0: the embeddings). With `rows` (no sessions or reads), the last layer runs its queries, attention, output projection and MLP at those
@@ -175,7 +176,8 @@ class FusedDecoder:
                 kv, c0 = None if a.is_kv_shared_layer else mm(x, w["qkv"][nh * hd:]), 0
             else:
                 Tq = T
-                kv, c0 = mm(x, w["qkv"]), nh * hd
+                project = workspace.projection if workspace is not None and isinstance(w["qkv"], torch.Tensor) else mm
+                kv, c0 = project(x, w["qkv"]), nh * hd
                 q = pw.gemma_norm_rope(kv[:, : nh * hd].view(T, nh, hd), cos, sin, a.q_norm.weight, norm_eps(a.q_norm))
             if a.is_kv_shared_layer:
                 k, v = shared[a.layer_type]

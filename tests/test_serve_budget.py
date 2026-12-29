@@ -46,6 +46,33 @@ class ServeBudgetTests(unittest.TestCase):
                 self.assertNotIn("max_round_tokens", batcher.call_args.kwargs)
                 http_server.assert_called_once()
 
+    def test_external_kv_requires_one_rank(self):
+        with self.assertRaisesRegex(SystemExit, "--vllm-kv requires --tp 1"):
+            serve.run(self.parse("--vllm-kv", "external", "--tp", "2"))
+
+    def test_serve_captures_online_graphs_before_pool_planning(self):
+        for kind, flags, full in (
+            ("qwen3_5", [], True), ("qwen3_5", ["--no-cuda-graphs"], False),
+            ("qwen3_5", ["--session-cache-gb", "1"], True),
+            ("qwen3_5", ["--session-cache-gb", "auto"], True),
+            ("qwen3_5", ["--prefix-tree"], False), ("qwen2", ["--prefix-tree"], True),
+            ("gemma4", ["--prefix-tree"], True), ("qwen2", ["--prefix-tree", "--tp", "2"], False),
+        ):
+            with self.subTest(kind=kind, flags=flags), contextlib.ExitStack() as stack:
+                args = self.parse("--device", "cuda:0", *flags)
+                stack.enter_context(patch("flide.runtime.engine.resolve_model", return_value="m"))
+                config = stack.enter_context(patch("flide.runtime.engine.model_config"))
+                config.return_value.model_type = kind
+                stack.enter_context(patch("flide.formats.detect", return_value=_Family))
+                engine = stack.enter_context(patch("flide.runtime.engine.Engine"))
+                stack.enter_context(patch("flide.runtime.online.Batcher"))
+                stack.enter_context(patch("flide.runtime.online.RadixBatcher"))
+                stack.enter_context(patch("flide.api.server.create_app"))
+                stack.enter_context(patch("flide.api.serve.freeze_heap"))
+                stack.enter_context(patch("uvicorn.run"))
+                serve.run(args)
+                self.assertEqual(engine.call_args.kwargs.get("capture") is True, full)
+
     def test_nonpositive_budgets_are_rejected(self):
         for value in ("0", "-1"):
             with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):

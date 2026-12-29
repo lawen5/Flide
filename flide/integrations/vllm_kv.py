@@ -192,7 +192,7 @@ def lend(engine, src: VllmKV, ref: str) -> list[int]:
     r = src.ref(ref)
     if sessions is None:
         src.release(ref)
-        raise ValueError("the session cache is off (--session-cache-gb)")
+        raise ValueError("the session cache is off (enable --prefix-tree)")
     if not src.held(ref):
         return r["tokens"] + r["rest"]
     n = len(r["tokens"])

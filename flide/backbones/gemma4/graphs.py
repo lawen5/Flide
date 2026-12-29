@@ -612,7 +612,7 @@ class GemmaGraphs:
             reads += 1 if one else len(sufs)
             ctx += n
             nres += entry is not None and start > 0
-            nsave += bool(mark and start < mark < len(pre))
+            nsave += bool(mark and start < mark <= len(pre))
         slots = next((s for s in SLOTS if s >= max(nres, nsave, 1)), None)
         if slots is None:
             return None
@@ -635,7 +635,7 @@ class GemmaGraphs:
         keep = [r[2] for r in reqs]
         saves = []
         for pre, sufs, entry, start, mark in reqs:
-            m = mark if mark and start < mark < len(pre) else None
+            m = mark if mark and start < mark <= len(pre) else None
             rows = self.sessions.reserve(self.bb.session_rows(m), keep=keep) if m else None
             saves.append((m, rows) if rows is not None else (None, None))
         if not self._capture_s(shape):

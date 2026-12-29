@@ -17,14 +17,31 @@ def _parse(*opts: str):
     return parser.parse_args(["serve", "--model", "unused", *opts])
 
 
-def test_experimental_flags_default_off_and_fp32():
+@pytest.mark.parametrize("command,required", [
+    ("run", ["--rows", "rows.jsonl", "--out", "out"]),
+    ("verify", ["--requests", "rows.jsonl"]),
+])
+def test_offline_budget_and_prefix_flags_are_independent(command, required):
+    from flide import verify
+    from flide.runtime import offline
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers()
+    offline.add_parser(sub)
+    verify.add_parser(sub)
+    for flags, enabled in (([], False), (["--prefix-tree"], True)):
+        args = parser.parse_args([command, "--model", "unused", *required, "--session-cache-gb", "2", *flags])
+        assert args.experimental_prefix_tree is enabled and args.session_cache_gb == 2
+
+
+def test_experimental_flags_default_off_and_auto():
     args = _parse()
     assert args.experimental_prefix_tree is False
-    assert args.session_mark_dtype == "fp32"
+    assert args.session_mark_dtype == "auto"
 
     args_on = _parse("--prefix-tree")
     assert args_on.experimental_prefix_tree is True
-    assert args_on.session_mark_dtype == "fp32"
+    assert args_on.session_mark_dtype == "auto"
 
     args_bf16 = _parse("--prefix-tree", "--session-mark-dtype", "bf16")
     assert args_bf16.experimental_prefix_tree is True
@@ -107,10 +124,40 @@ def test_serve_dispatches_radix_batcher_only_when_flag_on(monkeypatch):
     assert m_radix.call_count == 0
     assert m_eng.call_args.kwargs["experimental_prefix_tree"] is False
 
+    assert m_eng.call_args.kwargs["session_cache_gb"] == 0
+    serve.run(_parse("--session-cache-gb", "2"))
+    assert not m_eng.call_args.kwargs["experimental_prefix_tree"]
+    assert m_eng.call_args.kwargs["session_cache_gb"] == 2
+
     # Flag ON uses RadixBatcher and auto-enables session_cache_gb='auto'.
     serve.run(_parse("--prefix-tree"))
     assert m_radix.call_count == 1
     assert m_eng.call_args.kwargs["experimental_prefix_tree"] is True
     assert m_eng.call_args.kwargs["session_cache_gb"] == "auto"
+    assert "state_pool_slots" not in m_eng.call_args.kwargs
+    serve.run(_parse("--prefix-tree", "--session-cache-gb", "2"))
+    assert m_eng.call_args.kwargs["session_cache_gb"] == 2
 
 # SPDX-License-Identifier: Apache-2.0
+
+def test_mark_dtype_model_default_and_override(caplog):
+    from types import SimpleNamespace
+
+    text = SimpleNamespace(mamba_ssm_dtype="bfloat16")
+    assert settings.resolve_mark_dtype(SimpleNamespace(), "auto") == "fp32"
+    assert settings.resolve_mark_dtype(SimpleNamespace(text_config=text), "auto") == "bf16"
+    assert settings.resolve_mark_dtype(text, "fp32") == "fp32"
+    assert "Overriding model" in caplog.text
+    text.mamba_ssm_dtype = "float32"
+    assert settings.resolve_mark_dtype(text, "auto") == "fp32"
+    assert settings.resolve_mark_dtype(text, "bf16") == "bf16"
+
+
+def test_prefix_tree_replaces_state_pool_slots():
+    args = _parse("--prefix-tree", "--session-mark-dtype", "bf16")
+    assert args.experimental_prefix_tree and not hasattr(args, "state_pool_slots")
+    with pytest.raises(SystemExit):
+        _parse("--state-pool-slots", "auto")
+    from flide.runtime.engine import Engine
+    with pytest.raises(TypeError, match="experimental_prefix_tree"):
+        Engine("unused", device="cpu", state_pool_slots="auto")

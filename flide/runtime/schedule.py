@@ -13,6 +13,10 @@ from typing import Sequence
 
 from ..formats.base import Plan, Read
 from ..backbones.pack import Job
+from .memory.admission import PackedLayout, PackedPlanner
+from .memory.budget import WorkspaceCapacityError
+from .memory.attention_metadata import PackedMaps
+from .memory.checkpoint import PrefixCheckpoint
 
 
 @dataclass
@@ -20,12 +24,18 @@ class Piece:
     request: int                 # index into the plans
     branches: list[int]          # branch indices of that plan carried by this piece
     job: Job
+    layout: PackedLayout | None = None
 
 
 @dataclass
 class MicroBatch:
     pieces: list[Piece] = field(default_factory=list)
     tokens: int = 0
+    layout: PackedLayout | None = None
+
+    @property
+    def maps(self):
+        return self.layout.maps if self.layout else PackedMaps()
 
 
 def _piece(i: int, plan: Plan, branches: list[int], session: dict | None = None, first: bool = True) -> Piece:
@@ -89,33 +99,91 @@ def split_plan(i: int, plan: Plan, budget: int, session: dict | None = None) -> 
 
 
 def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = None,
-             slots: int | None = None) -> list[MicroBatch]:
+             slots: int | None = None, *, workspace=None, requests=(), indexed=True) -> list[MicroBatch]:
+    planner = PackedPlanner(workspace, requests) if workspace is not None else None
     pieces = []
     for i, p in enumerate(plans):
         if p is not None:
-            pieces.extend(split_plan(i, p, budget, (sessions or {}).get(i)))
-    return group(pieces, budget, slots)
+            session = (sessions or {}).get(i)
+            cap = budget
+            layout = requests[i].packed if requests else None
+            mandatory = layout
+            if layout and not session:
+                cap = min(cap, layout.limit)
+                if len(p.prefix) >= cap and len(p.prefix) + cap > layout.limit:
+                    cap = layout.limit
+            if planner and indexed and session:
+                start, marks = session["start"], session["marks"]
+                live = len(p.prefix) - start
+                dense = bool(start and not isinstance(session["resume"].states[start], PrefixCheckpoint))
+                required = live + max(map(len, p.suffixes))
+                while True:
+                    if mandatory and not marks:
+                        layout = mandatory
+                        limit = layout.limit
+                        break
+                    maps = PackedMaps.prefix(len(p.prefix), start, marks, workspace.pool.rows, dense=dense)
+                    depth = int(bool(live or dense)) + sum(start < m < len(p.prefix) for m in marks)
+                    layout = planner.layout(p.tokens - start, depth, maps)
+                    limit = layout.limit
+                    if required <= limit:
+                        break
+                    if not marks:
+                        raise WorkspaceCapacityError(f"prefix and branch need {required} tokens, workspace limit {limit}")
+                    # Drop optional forks first, then the terminal save. Reads stay pinned.
+                    marks = marks[1:]
+                    session = dict(session, marks=marks)
+                cap = min(budget, limit)
+                if live >= cap and live + cap > limit:
+                    cap = limit
+            split = split_plan(i, p, cap, session)
+            if p.prefix and planner:
+                for piece in split:
+                    # Only the first piece writes optional checkpoints.
+                    selected = layout if piece is split[0] else mandatory
+                    if selected and selected.tokens != piece.job.tokens:
+                        selected = planner.layout(piece.job.tokens, selected.levels, selected.maps)
+                    piece.layout = selected
+            pieces.extend(split)
+    return group(pieces, budget, slots, planner=planner, indexed=indexed)
 
 
 def levels(job: Job) -> int:
-    """The prefix levels a job puts in a micro-batch: its prefix cut at the marks inside it, as `pack` cuts it."""
+    """Recurrent workspace slots. A complete pooled hit needs only its read lease."""
+    if job.start and job.start == len(job.prefix) and isinstance(job.resume.states[job.start], PrefixCheckpoint):
+        return 0
     return 1 + len({m for m in job.marks if job.start < m < len(job.prefix)})
 
 
-def group(pieces: list[Piece], budget: int, slots: int | None = None) -> list[MicroBatch]:
-    """Pieces into micro-batches of at most `budget` tokens, shortest first; with `slots`, also of at most that many
-    prefix levels (a backbone that holds a recurrent state for every level of a micro-batch: its `state_slots`)."""
-    pieces = sorted(pieces, key=lambda x: x.job.tokens)
+def group(pieces: list[Piece], budget: int, slots: int | None = None, *, planner=None, indexed=True) -> list[MicroBatch]:
+    """Validate all final shapes before the first launch, shortest pieces first."""
     batches: list[MicroBatch] = []
     cur = MicroBatch()
     held = 0
-    for piece in pieces:
+    for piece in sorted(pieces, key=lambda x: x.job.tokens):
         t = piece.job.tokens
-        n = levels(piece.job) if slots is not None else 0
-        if cur.pieces and (cur.tokens + t > budget or (slots is not None and held + n > slots)):
-            batches.append(cur)
-            cur = MicroBatch()
-            held = 0
+        layout = piece.layout
+        n = layout.levels if layout else 0
+        if not layout and (planner or slots is not None):
+            n = levels(piece.job)
+        if planner and layout is None:
+            maps = PackedMaps.job(piece.job, planner.workspace.pool.rows) if indexed else PackedMaps()
+            layout = planner.layout(t, n, maps)
+        if layout and t > layout.limit:
+            raise WorkspaceCapacityError(f"layer workspace token limit {max(layout.limit, 0)}, "
+                                         f"unsplittable piece needs {t}")
+        candidate = layout
+        if cur.pieces:
+            full = cur.tokens + t > budget or (slots is not None and held + n > slots)
+            if not full and planner:
+                candidate = planner.layout(cur.tokens + t, held + n, cur.maps + layout.maps)
+                full = candidate.tokens > candidate.limit
+            if full:
+                batches.append(cur)
+                cur = MicroBatch()
+                held = 0
+                candidate = layout
+        cur.layout = candidate
         cur.pieces.append(piece)
         cur.tokens += t
         held += n

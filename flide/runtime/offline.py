@@ -123,7 +123,7 @@ def _request(row):
     return SystemOneRequest.model_validate(req)
 
 
-def _init_worker(name: str, module: str, model_dir: str, format_args: dict, plan_args: dict):
+def _init_worker(name: str, module: str, model_dir: str, format_args: dict, plan_args: dict, prefix_tree=False):
     """A planning process: the family's module imported first, so a family registered by an import rather than an entry
     point is known here too. A failure is kept for the first row to raise: a pool whose initializer raises starts new
     workers forever, and the run would hang."""
@@ -131,7 +131,10 @@ def _init_worker(name: str, module: str, model_dir: str, format_args: dict, plan
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     try:
         importlib.import_module(module)
-        _worker = (formats.get(name)(model_dir, **format_args), plan_args)
+        family = formats.get(name)(model_dir, **format_args)
+        if prefix_tree:
+            family._prefix_tree_media_keys = True
+        _worker = (family, plan_args)
     except Exception as exc:
         _worker = exc
 
@@ -170,11 +173,11 @@ def _plan_rows_sent(rows: list) -> bytes:
     return _sent(_plan_rows(rows))
 
 
-def plan_iter(rows, name, model_dir, workers, format_args, plan_args, ahead: int | None = None):
+def plan_iter(rows, name, model_dir, workers, format_args, plan_args, ahead: int | None = None, *, prefix_tree=False):
     """(row, (status, plan, error)) per row, in row order, planned by `workers` processes ahead of the consumer: at
     most `ahead` rows read and sent to them before it takes them (None: no bound). Returns (iterator, pool or None);
     close the pool when done."""
-    args = (name, formats.get(name).__module__, model_dir, format_args, plan_args)
+    args = (name, formats.get(name).__module__, model_dir, format_args, plan_args, prefix_tree)
     if workers <= 1:
         _init_worker(*args)
         return ((row, _plan_row(row)) for row in rows), None
@@ -201,9 +204,9 @@ def _ahead(pool, rows, ahead: int | None):
         yield from zip(chunk, pickle.loads(res.get()))
 
 
-def plan_all(rows, name, model_dir, workers, format_args, plan_args, log):
+def plan_all(rows, name, model_dir, workers, format_args, plan_args, log, *, prefix_tree=False):
     plans, status = [None] * len(rows), [("ok", None)] * len(rows)
-    args = (name, formats.get(name).__module__, model_dir, format_args, plan_args)
+    args = (name, formats.get(name).__module__, model_dir, format_args, plan_args, prefix_tree)
     step = max(1, len(rows) // 10)
     if workers <= 1:
         _init_worker(*args)
@@ -296,10 +299,12 @@ def run_streamed(args, rows, total, name, model_dir, format_args, plan_args, out
     from .engine import Engine
     t_wall = time.perf_counter()
     ahead = args.max_pending or 2 * args.stream_block
-    it, pool = plan_iter(rows, name, model_dir, args.workers, format_args, plan_args, ahead=ahead)
+    it, pool = plan_iter(rows, name, model_dir, args.workers, format_args, plan_args, ahead=ahead,
+                         prefix_tree=args.experimental_prefix_tree)
     t0 = time.perf_counter()
     engine = Engine(model_dir, format=name, device=args.device, dtype=args.dtype, budget=args.budget,
                     attention_backend=args.attention_backend,
+                    experimental_prefix_tree=args.experimental_prefix_tree,
                     session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
                     prefill_chunk=args.prefill_chunk,
                     backbone_options=_backbone_options(args.quantize),
@@ -441,7 +446,8 @@ def run(args) -> None:
     if args.stream_block > 0:
         timing = run_streamed(args, rows, total, name, model_dir, format_args, plan_args, out, log, append=done > 0)
         env = {"engine": "flide", "format": name, "quantize": args.quantize, "batch_invariant": args.batch_invariant,
-               "session_cache_gb": args.session_cache_gb, "session_min_tokens": args.session_min_tokens,
+               "prefix_tree": args.experimental_prefix_tree, "session_cache_gb": args.session_cache_gb,
+               "session_min_tokens": args.session_min_tokens,
                "prefill_chunk": args.prefill_chunk,
                "model": model_dir, "dtype": timing["dtype"], "format_args": format_args, "plan_args": plan_args,
                "device": _device_name(args.device),
@@ -456,13 +462,15 @@ def run(args) -> None:
 
     rows = list(rows)
     t0 = time.perf_counter()
-    plans, status = plan_all(rows, name, model_dir, args.workers, format_args, plan_args, log)
+    plans, status = plan_all(rows, name, model_dir, args.workers, format_args, plan_args, log,
+                             prefix_tree=args.experimental_prefix_tree)
     t_plan = time.perf_counter() - t0
     log(f"plan done in {t_plan:.1f}s, {sum(p is not None for p in plans)} ok")
 
     t0 = time.perf_counter()
     engine = Engine(model_dir, format=name, device=args.device, dtype=args.dtype, budget=args.budget,
                     attention_backend=args.attention_backend,
+                    experimental_prefix_tree=args.experimental_prefix_tree,
                     session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
                     prefill_chunk=args.prefill_chunk,
                     backbone_options=_backbone_options(args.quantize),
@@ -507,7 +515,8 @@ def run(args) -> None:
               **row_report(row_ms, args.device), "workers": args.workers, "counts": counts,
               "sessions": engine.sessions.stats() if engine.sessions is not None else None}
     env = {"engine": "flide", "format": name, "quantize": args.quantize, "batch_invariant": args.batch_invariant,
-           "session_cache_gb": args.session_cache_gb, "session_min_tokens": args.session_min_tokens,
+           "prefix_tree": args.experimental_prefix_tree, "session_cache_gb": args.session_cache_gb,
+           "session_min_tokens": args.session_min_tokens,
            "prefill_chunk": args.prefill_chunk, "model": model_dir, "dtype": _dtype(engine), "format_args": format_args, "plan_args": plan_args,
            "device": _device_name(args.device), "torch": torch.__version__,
            "rows": [str(x) for x in args.rows], "every": args.every, "limit": args.limit,
@@ -675,10 +684,12 @@ def add_parser(sub) -> None:
     p.add_argument("--budget", type=int, default=None,
                    help="tokens per micro-batch (default 65536, or 16384 on a card of 24 GB or less)")
     p.add_argument("--session-cache-gb", type=_cache_size, default=0.0,
-                   help="GPU memory for saved prefix states; a row that extends an earlier one resumes from it "
-                        "(a block is scheduled whole, so --stream-block decides how often that can happen)")
+                   help="Managed CUDA workspace and KV/state budget per GPU in GiB (0 or auto: automatic). "
+                        "Other backbones: session cache size")
+    p.add_argument("--prefix-tree", dest="experimental_prefix_tree", action="store_true",
+                   help="enable prefix reuse across batches on supported models")
     p.add_argument("--session-min-tokens", type=int, default=None,
-                   help="shortest prefix the session cache saves (default: by model size, 2048 to 256)")
+                   help="shortest saved prefix (default: 1024 for managed CUDA backbones, otherwise by model size)")
     p.add_argument("--prefill-chunk", type=int, default=0,
                    help="run a prefix longer than this many tokens in chunks of it on the packed path, so a forward's activations stay bounded (a multiple of 64; 0, the default: whole). Qwen3.5; LFM2 and LFM3 run a prefix whole and its per-token work in chunks of it")
     p.add_argument("--workers", type=int, default=None,

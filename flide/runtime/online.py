@@ -8,11 +8,9 @@ A round runs as one replay of a flat graph: every prefix and branch of the round
 between them, graphs captured at start; a request alone runs this way too. Rounds that do not fit the flat graphs
 run as a packed eager forward.
 
-With the session cache, a request that resumes a saved state (an agent's next step) computes a small part of its
-tokens. The GPU thread then takes the waiting requests in order of when each would be done if it ran alone from its
-arrival (arrival plus its tokens to compute at the rate the GPU has computed so far), so such a request goes ahead of
-long ones that came shortly before it, and a long one waits at most about its own run time longer than in arrival
-order (`_take_ordered`).
+With the session cache the GPU thread ranks a small FIFO window by estimated finish time.
+The oldest request can yield one launch before it has priority. Further requests can
+still join a round in queue order while the token and memory budgets allow.
 
 Head outputs go back to the request's thread, which finishes the answer. Planning and finishing of other
 requests overlap the GPU round.
@@ -20,6 +18,7 @@ requests overlap the GPU round.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import contextlib
 import logging
 import queue
 import threading
@@ -31,10 +30,15 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
+from .memory.admission import wait_for_capacity
+from .memory.budget import WorkspaceCapacityError
 from .merge import _key
 from .tree_plan import PackedTokenTracker, precompute_prefix_hashes
 
 log = logging.getLogger("flide.online")
+
+REORDER_WINDOW = 4
+MAX_HEAD_BYPASSES = 1
 
 
 class PlannerPool:
@@ -105,7 +109,9 @@ class _Item:
     plan: Any
     future: cf.Future
     t_in: float = field(default_factory=time.perf_counter)
-    cost: int = 0   # tokens to compute (`Engine.cost`), set when the GPU thread first sees it in an ordered batcher
+    cost: int = 0
+    fifo_rank: int = REORDER_WINDOW
+    bypasses: int = 0
 
 
 class _Pending:
@@ -164,6 +170,10 @@ class Batcher:
         self.queue_s = 0.0
         self.forward_s = 0.0
         self.max_round = 0
+        self.memory_waits = self.memory_splits = self.memory_rejections = 0
+        self.reordered = self.starvation_protected = 0
+        self.reservation_failures = self.runtime_capacity_errors = self.runtime_failures = 0
+        self.memory_wait_s = 0.0
         self._capture_more(graphs)
         self._thread = threading.Thread(target=self._loop, name="flide-gpu", daemon=True)
         self._thread.start()
@@ -253,11 +263,21 @@ class Batcher:
         """What this batcher has served since start, and where the GPU thread's time went."""
         from .diagnostics import diagnostics
 
+        profile = getattr(self.engine, "pool_profile", None) or {}
         return {"limits": {"max_batch_tokens": self.max_round_tokens,
+                           **{k: profile[k] for k in ("model_context_tokens", "max_cold_prefix_tokens",
+                                                       "max_forward_tokens", "max_prefix_levels") if k in profile},
                            "engine_microbatch_tokens": self.engine.budget,
                            "max_request_tokens": getattr(getattr(self.engine, "format", None), "max_request_tokens", None)},
                 **diagnostics(self.engine, memory_details=memory_details),
                 "rounds": self.rounds, "requests": self.requests, "planning": self._planning,
+                "memory_admission": {"waits": self.memory_waits, "splits": self.memory_splits,
+                                     "rejections": self.memory_rejections, "reordered": self.reordered,
+                                     "starvation_protected": self.starvation_protected,
+                                     "reservation_failures": self.reservation_failures,
+                                     "runtime_capacity_errors": self.runtime_capacity_errors,
+                                     "runtime_failures": self.runtime_failures,
+                                     "memory_wait_s": round(self.memory_wait_s, 6)},
                 "queue_s": round(self.queue_s, 3), "forward_s": round(self.forward_s, 3),
                 "max_round": self.max_round, "avg_round": round(self.requests / self.rounds, 2) if self.rounds else 0.0,
                 "streams": streams.stats() if (streams := getattr(self.engine, "streams", None)) is not None else None}
@@ -295,6 +315,18 @@ class Batcher:
             tokens += _adds(item.plan, seen)
         return items
 
+    def _estimate(self, item):
+        if item.future.cancelled():
+            return False
+        try:
+            item.cost = self.engine.cost(item.plan)
+            return True
+        except Exception as exc:
+            # A malformed prefix must not stop the sole GPU submission thread.
+            if item.future.set_running_or_notify_cancel():
+                item.future.set_exception(exc)
+            return False
+
     def _pull(self, timeout: float | None = None) -> None:
         """Move the queued requests to the waiting list with their cost: waits for one up to `timeout` (None: as long
         as it takes, 0: not at all)."""
@@ -303,40 +335,130 @@ class Batcher:
         except queue.Empty:
             return
         while True:
-            item.cost = self.engine.cost(item.plan)
-            self._waiting.append(item)
+            if self._estimate(item):
+                self._waiting.append(item)
             try:
                 item = self.q.get(timeout=0)
             except queue.Empty:
                 return
 
+    def _refresh_window(self, wait):
+        # Queued items may have become hits or lost their checkpoint since the last launch.
+        self._waiting = [it for it in self._waiting if not it.future.cancelled()]
+        if hasattr(getattr(self, "engine", None), "cost"):
+            self._waiting[:REORDER_WINDOW] = [it for it in self._waiting[:REORDER_WINDOW] if self._estimate(it)]
+        if len(self._waiting) < REORDER_WINDOW:
+            self._pull(None if wait and not self._waiting else 0)
+
+    def _order_window(self):
+        """Restore queue order after a partial admission, then rank only the first few."""
+        self._waiting = [it for it in self._waiting if not it.future.cancelled()]
+        window = self._waiting[:REORDER_WINDOW]
+        # Survivors of the previous window precede untouched FIFO items,
+        # including when the memory check returned some candidates to us.
+        window.sort(key=lambda it: it.fifo_rank)
+        rate = self._computed / self._busy if self._busy > 0 else 0.0
+        for rank, item in enumerate(window):
+            item.fifo_rank = rank
+        if rate and window:
+            first = int(window[0].bypasses >= MAX_HEAD_BYPASSES)
+            window[first:] = sorted(window[first:], key=lambda it: it.t_in + it.cost / rate)
+        self._waiting[:len(window)] = window
+
+    def _record_launch(self, group):
+        """Charge one bypass only after submission, never on a poll or rejection."""
+        if not self.ordered:
+            return
+        if any(it.fifo_rank == 0 for it in group):
+            self.starvation_protected += int(any(it.bypasses for it in group))
+            return
+        for item in self._waiting[:REORDER_WINDOW]:
+            if item.fifo_rank == 0 and not item.future.cancelled() and item.bypasses < MAX_HEAD_BYPASSES:
+                item.bypasses += 1
+                self.reordered += 1
+                break
+
     def _take_ordered(self, wait: bool) -> list[_Item]:
-        """A round from the waiting requests, the soonest done first (arrival plus cost over the rate computed so far;
-        arrival order until a round has run). A request costing more than twice what the round holds so far waits
-        for the next round, so a long one does not hold back the short ones ahead of it. Requests cancelled while
-        they waited leave the list; without `wait`, nothing waiting gives an empty round."""
-        if not self._waiting:
-            self._pull(None if wait else 0)
+        """Rank the head window, then fill the round subject to token and cost limits."""
+        self._refresh_window(wait)
+        engine = getattr(self, "engine", None)
+        pooled = getattr(engine, "runtime_pool", None) is not None or getattr(engine, "state_pool", None) is not None
         start = time.perf_counter()
-        while sum(it.plan.tokens for it in self._waiting) < self.max_round_tokens:
+        while sum(it.cost if pooled else it.plan.tokens for it in self._waiting) < self.max_round_tokens:
             self._pull(0)
             waited = time.perf_counter() - start
             limit = max(self.window, self.gather if self._planning > 0 else 0.0)
             if waited >= limit:
                 break
             self._pull(min(limit - waited, 0.0005))
-        self._waiting = [it for it in self._waiting if not it.future.cancelled()]
-        rate = self._computed / self._busy if self._busy > 0 else 0.0
-        self._waiting.sort(key=(lambda it: it.t_in + it.cost / rate) if rate > 0 else (lambda it: it.t_in))
+        self._order_window()
         n = tokens = cost = 0
         for it in self._waiting:
-            if n and (tokens + it.plan.tokens > self.max_round_tokens or it.cost > 2 * cost):
+            add = it.cost if pooled else it.plan.tokens
+            if n and (tokens + add > self.max_round_tokens or it.cost > 2 * cost):
                 break
             n += 1
-            tokens += it.plan.tokens
+            tokens += add
             cost += it.cost
         items, self._waiting = self._waiting[:n], self._waiting[n:]
         return items
+
+    def _admit(self, items, *, running=False):
+        """Reserve the runnable prefix. No lease survives a wait or a cancelled plan."""
+        pool = getattr(self.engine, "runtime_pool", None)
+        if pool is None:
+            return items, [], None
+        waiting = False
+        replanned = False
+        cap = len(items)
+        while items:
+            items = [it for it in items if not it.future.cancelled()]
+            if not items:
+                break
+            try:
+                plan = self.engine.plan_round([it.plan for it in items[:cap]])
+                if plan.count:
+                    try:
+                        reservation = pool.reserve_round(plan)
+                    except Exception:
+                        self.reservation_failures += 1
+                        raise
+                    if reservation is not None:
+                        self.memory_splits += int(plan.count < len(items))
+                        return items[:plan.count], items[plan.count:], reservation
+                    self.reservation_failures += 1
+                    # A concurrent cache change invalidates the snapshot. Replan
+                    # once before reducing the batch or reporting a hard failure.
+                    if not replanned:
+                        replanned = True
+                        continue
+                    if plan.count > 1:
+                        # Preserve the largest runnable prefix. Removing a tail
+                        # request may change the merge map and shared block set.
+                        cap = plan.count - 1
+                        continue
+                    if not pool.manager.busy_count():
+                        raise WorkspaceCapacityError("cannot reserve mandatory blocks in an idle pool")
+                if not waiting:
+                    self.memory_waits += 1
+                    waiting = True
+                start = time.perf_counter()
+                try:
+                    wait_for_capacity(pool.manager)
+                finally:
+                    self.memory_wait_s += time.perf_counter() - start
+                cap, replanned = len(items), False
+            except Exception as exc:
+                if isinstance(exc, WorkspaceCapacityError):
+                    self.memory_rejections += 1
+                else:
+                    log.exception("request memory planning failed")
+                head = items.pop(0)
+                if running or head.future.set_running_or_notify_cancel():
+                    head.future.set_exception(exc)
+                waiting = replanned = False
+                cap = len(items)
+        return [], [], None
 
     def _loop(self):
         device = self.engine.backbone.device
@@ -352,34 +474,76 @@ class Batcher:
             collector = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="flide-collect",
                                               initializer=torch.cuda.set_device, initargs=(device,))
         retiring = None
+        deferred = []
         while True:
-            items = self._take_ordered(wait=True) if self.ordered else self._take(wait=True)
+            items = deferred or (self._take_ordered(wait=True) if self.ordered else self._take(wait=True))
+            items, deferred, reservation = self._admit(items)
+            if self.ordered and deferred:
+                # Reconsider unlaunched candidates with the original head.
+                self._waiting[:0] = deferred
+                deferred = []
+            admitted = len(items)
             items = [item for item in items if item.future.set_running_or_notify_cancel()]
+            if reservation is not None and len(items) != admitted:
+                # A cancellation raced with reservation. Even the merge map may have changed.
+                reservation.close()
+                reservation = None
             if not items:
                 continue
+            for group, launched, t0 in self._launch_rounds(items, reservation):
+                self._record_launch(group)
+                if collector is None:
+                    self._deliver(group, launched, t0)
+                else:
+                    if retiring is not None:
+                        retiring.result()
+                    retiring = collector.submit(self._deliver, group, launched, t0)
+                del group, launched
+            del items, reservation
+
+    def _launch_rounds(self, items, reservation=None):
+        """Only unsubmitted items can return to admission after a late cancellation."""
+        while items:
+            if reservation is None:
+                group, items, reservation = self._admit(items, running=True)
+            else:
+                group, items = items, []
+            if not group:
+                return
             t0 = time.perf_counter()
             try:
-                launched = self.engine.forward_launch([it.plan for it in items], mode="batch")
-            except Exception as exc:  # one bad round must not take the server down
-                log.exception("round of %d requests failed", len(items))
-                for it in items:
-                    it.future.set_exception(exc)
-                continue
-            if collector is None:
-                self._deliver(items, launched, t0)
+                with reservation or contextlib.nullcontext():
+                    kwargs = {"reserved": reservation.inputs} if reservation else {}
+                    launched = self.engine.forward_launch([it.plan for it in group], mode="batch", **kwargs)
+            except Exception as exc:
+                # Work may already be queued and checkpoints or streams advanced.
+                # Never resubmit any member of this group, even on a capacity error.
+                self._fail_round(group, "launch", exc)
             else:
-                if retiring is not None:
-                    retiring.result()
-                retiring = collector.submit(self._deliver, items, launched, t0)
-            del items, launched
+                yield group, launched, t0
+            reservation = None
+
+    def _fail_round(self, items, stage, exc):
+        capacity = isinstance(exc, WorkspaceCapacityError)
+        with self._count:  # launch and collection can fail on different threads
+            self.runtime_failures += 1
+            self.runtime_capacity_errors += int(capacity)
+        log.exception("%s during %s of %d requests (%d input tokens)",
+                      "unexpected workspace capacity error" if capacity else "round failure",
+                      stage, len(items), sum(getattr(it.plan, "tokens", 0) for it in items))
+        for it in items:
+            it.future.set_exception(exc)
 
     def _deliver(self, items, launched, t0):
         try:
             outs, paths = self.engine.forward_collect(launched)
+            # Output completion is a natural time to retire leases and wake
+            # the submission thread. Only completed events release references.
+            pool = getattr(self.engine, "runtime_pool", None)
+            if pool is not None:
+                pool.manager.collect()
         except Exception as exc:
-            log.exception("round of %d requests failed", len(items))
-            for it in items:
-                it.future.set_exception(exc)
+            self._fail_round(items, "collection", exc)
             return
         now = time.perf_counter()
         dt = now - t0
@@ -459,21 +623,21 @@ class RadixBatcher(Batcher):
         return max(0, raw - item.cost)
 
     def _adds(self, tracker, item: _Item, dedup: bool, keep: bool = True) -> int:
-        """Tokens `item` adds to a round: all of them, as Batcher counts them, less what an earlier request of the
-        round already computes beyond the cache (the tree runs that once). A round that shares nothing beyond the
-        cache runs the session paths, so it is cut where Batcher cuts it and the next round's setup overlaps this
-        one's GPU work; `keep` records the item in `tracker`."""
+        """Count new compute separately from cached attention context."""
+        engine = getattr(self, "engine", None)
+        pooled = getattr(engine, "runtime_pool", None) is not None or getattr(engine, "state_pool", None) is not None
         if not dedup:
-            return item.plan.tokens
+            return item.cost if pooled else item.plan.tokens
         st = self._cached_start(item)
+        if pooled and st and (st == len(item.plan.prefix) or st % tracker.page_size):
+            return item.cost  # excluded from tree execution
         add = tracker.added_tokens(item.plan, cached_start=st)
         if keep:
             tracker.add(item.plan, cached_start=st)
-        return st + add
+        return add if pooled else st + add
 
     def _take_ordered(self, wait: bool) -> list[_Item]:
-        if not self._waiting:
-            self._pull(None if wait else 0)
+        self._refresh_window(wait)
         dedup = self._can_dedup_round()
 
         def waiting_tokens() -> int:
@@ -488,11 +652,11 @@ class RadixBatcher(Batcher):
             if waited >= limit:
                 break
             self._pull(min(limit - waited, 0.0005))
-        self._waiting = [it for it in self._waiting if not it.future.cancelled()]
-        rate = self._computed / self._busy if self._busy > 0 else 0.0
-        self._waiting.sort(key=(lambda it: it.t_in + it.cost / rate) if rate > 0 else (lambda it: it.t_in))
+        self._order_window()
 
         tracker = PackedTokenTracker()
+        # The engine rechecks current matches and workspace index bytes in
+        # _admit. Logical context length does not measure physical KV demand.
         n = tokens = cost = 0
         for it in self._waiting:
             add = self._adds(tracker, it, dedup, keep=False)

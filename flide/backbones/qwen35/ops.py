@@ -8,7 +8,9 @@ import torch
 from ... import settings
 from ...kernels import attention as attn_kernel, pointwise as pw
 from ..base import norm_eps
-from ...kernels.fp8 import mm, swiglu_mm
+from ...kernels.fp8 import Fp8Weight, mm, mm_into, swiglu_mm
+from ...kernels.fp8_block import Fp8BlockWeight
+from ...kernels.int8 import Int8Weight
 
 
 def merge(linears) -> torch.Tensor:
@@ -39,8 +41,8 @@ def final_norm(norm, h):
     return pw.rms_norm(h, norm.weight, norm_eps(norm)) if settings.batch_invariant else norm(h)
 
 
-def add_rms(h, d, w, eps: float, dtype=None):
-    return pw.rms_norm(h, w, eps, residual=d, dtype=dtype)
+def add_rms(h, d, w, eps: float, dtype=None, *, inplace=False):
+    return pw.rms_norm(h, w, eps, residual=d, dtype=dtype, inplace=inplace)
 
 
 def lerp(x, y, g: float):
@@ -52,13 +54,18 @@ def lerp(x, y, g: float):
 swiglu = pw.swiglu   # the very function, so the float8 experts know it and scale its rows as they compute them
 
 
-def ffn(w: dict, x):
+def ffn(w: dict, x, scratch=torch):
     """A layer's feed-forward on rows x: its dense MLP, or its mixture of experts (kernels/moe.py)."""
     if "experts" in w:
         from ...kernels.moe import moe
 
         return moe(x, w, mm, swiglu)
-    return swiglu_mm(mm(x, w["gate_up"]), w["inter"], w["down"])
+    gu = project(x, w["gate_up"], scratch)
+    # Preserve FP8's fused SwiGLU + token scaling. The down projection
+    # escapes this lease and must own its output.
+    if scratch is not torch and isinstance(w["down"], (torch.Tensor, Int8Weight, Fp8BlockWeight)):
+        return mm(swiglu(gu, w["inter"], scratch), w["down"])
+    return swiglu_mm(gu, w["inter"], w["down"])
 
 
 def ffn_add_rms(w: dict, x, h, norm_weight, eps: float):
@@ -70,24 +77,24 @@ def ffn_add_rms(w: dict, x, h, norm_weight, eps: float):
     return add_rms(h, ffn(w, x), norm_weight, eps)
 
 
-def gated_rms(o, z, w, eps: float):
-    return pw.gated_rms(o, z, w, eps)
+def gated_rms(o, z, w, eps: float, out=None):
+    return pw.gated_rms(o, z, w, eps, out)
 
 
 def gated_rms_segments(parts, z, w, eps: float):
     return pw.gated_rms_segments(parts, z, w, eps)
 
 
-def qk_norm_rope(q, k, cos, sin, wq, wk, eps: float):
-    return pw.qk_norm_rope(q, k, cos, sin, wq, wk, eps)
+def qk_norm_rope(q, k, cos, sin, wq, wk, eps: float, scratch=torch):
+    return pw.norm_rope(q, cos, sin, wq, eps, scratch), pw.norm_rope(k, cos, sin, wk, eps, scratch)
 
 
 def norm_rope(x, cos, sin, w, eps: float):
     return pw.norm_rope(x, cos, sin, w, eps)
 
 
-def gate(o, g):
-    return pw.gate(o, g)
+def gate(o, g, scratch=torch):
+    return pw.gate(o, g, scratch)
 
 
 # The last layer when a forward is read only at some rows: every row's keys and values (what the layer's attention
@@ -100,7 +107,36 @@ def split_rows(w, n: int):
     return (w[:n], w[n:]) if isinstance(w, torch.Tensor) else w.split(n)
 
 
-def last_qkv(m, w, x, rows, cos, sin):
+def project(x, weight, scratch):
+    if scratch is torch or not isinstance(weight, (torch.Tensor, Int8Weight, Fp8Weight, Fp8BlockWeight)):
+        return mm(x, weight)
+    dtype = x.dtype if isinstance(weight, torch.Tensor) else weight.out_dtype
+    out = scratch.empty(x.shape[0], weight.shape[0], device=x.device, dtype=dtype)
+    if isinstance(weight, Fp8Weight):
+        weight.into(x, out, scratch=scratch)
+    else:
+        mm_into(x, weight, out)
+    return out
+
+
+def attention_qkv(m, w, x, rows, cos, sin, scratch=torch):
+    """Project all KV rows and either all queries or just the final reads."""
+    if rows is not None:
+        return last_qkv(m, w, x, rows, cos, sin, scratch)
+    T, hd = x.shape[0], m.head_dim
+    nh, nkv = w["heads"]
+    p = project(x, w["qkv"], scratch)
+    if profile := w.get("_memory_profile"):
+        profile.peak("qkv", p)
+    qg = p[:, : nh * 2 * hd].view(T, nh, 2 * hd)
+    q, gate = qg[..., :hd], qg[..., hd:]
+    k = p[:, nh * 2 * hd: nh * 2 * hd + nkv * hd].view(T, nkv, hd)
+    v = p[:, nh * 2 * hd + nkv * hd:].view(T, nkv, hd)
+    q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, norm_eps(m.q_norm), scratch)
+    return q, gate, k, v
+
+
+def last_qkv(m, w, x, rows, cos, sin, scratch=torch):
     """Merged attention projection of the last layer: q and gate [n, heads, hd] of `rows` (q normed and rotated),
     k (normed, rotated) and v [T, kv heads, hd] of every row."""
     hd = m.head_dim
@@ -110,13 +146,14 @@ def last_qkv(m, w, x, rows, cos, sin):
         split = w["split"] = (w["qkv"], *split_rows(w["qkv"], nh * 2 * hd))
     _, wq, wkv = split
     T = x.shape[0]
-    kv = mm(x, wkv)
-    k = norm_rope(kv[:, : nkv * hd].view(T, nkv, hd), cos, sin, m.k_norm.weight, norm_eps(m.q_norm))
+    kv = project(x, wkv, scratch)
+    k = pw.norm_rope(kv[:, : nkv * hd].view(T, nkv, hd), cos, sin, m.k_norm.weight, norm_eps(m.q_norm), scratch)
     v = kv[:, nkv * hd:].view(T, nkv, hd)
-    qg = mm(x.index_select(0, rows), wq).view(-1, nh, 2 * hd)
+    qg = project(x.index_select(0, rows), wq, scratch).view(-1, nh, 2 * hd)
     if profile := w.get("_memory_profile"):
         profile.peak("qkv", qg, kv)
-    q = norm_rope(qg[..., :hd], cos.index_select(0, rows), sin.index_select(0, rows), m.q_norm.weight, norm_eps(m.q_norm))
+    q = pw.norm_rope(qg[..., :hd], cos.index_select(0, rows), sin.index_select(0, rows), m.q_norm.weight,
+                     norm_eps(m.q_norm), scratch)
     return q, qg[..., hd:], k, v
 
 

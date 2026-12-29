@@ -5,13 +5,13 @@ fork     every question of every request against the same question asked alone (
          questions whose head outputs are the same bits
 load     every request alone against the same requests shuffled into rounds of 2, 8 and 32, as a loaded server
          batches them: the requests whose head outputs keep their bits, and the largest gap
-session  (with --session-cache-gb) each state grown in four steps, every step answered with the session cache on,
+session  (with prefix caching) each state grown in four steps, every step answered with the session cache on,
          resuming from the step before, and off: the tokens resumed, the largest gap, the top answers that agree
 
 A top answer that moves counts against a check only where the reference's top two options are at least 0.05 apart.
 With --batch-invariant, any bit that moves in load fails it too: that mode promises the same bits at any load.
 
-    flide verify --model M --requests requests.jsonl [--limit 32] [--batch-invariant] [--session-cache-gb 4]
+    flide verify --model M --requests requests.jsonl [--limit 32] [--batch-invariant] [--prefix-tree --session-cache-gb 4]
 """
 from __future__ import annotations
 
@@ -91,6 +91,7 @@ def run(args) -> None:
     family = formats.detect(model_dir, model_config(model_dir), args.format)
     eng = Engine(model_dir, format=family.name, device=args.device,
                  backbone_options={"cuda_graphs": True, "quantize": args.quantize},
+                 experimental_prefix_tree=args.experimental_prefix_tree,
                  session_cache_gb=args.session_cache_gb, batch_invariant=args.batch_invariant,
                  **_family_options(family, parse_kv(args.format_arg)))
     reqs, plans = [], []
@@ -153,7 +154,7 @@ def run(args) -> None:
 
     cache = eng.sessions
     if cache is None:
-        lines.append("session  skip  run with --session-cache-gb to check the session cache")
+        lines.append("session  skip  use --prefix-tree on managed CUDA backbones or --session-cache-gb on session backbones")
     else:
         sess = _Check("session")
         before = cache.saved_tokens
@@ -166,11 +167,12 @@ def run(args) -> None:
                 req = SystemOneRequest.model_validate({**r, "state": "\n".join(rows[:c])})
                 try:
                     eng.sessions = None
-                    off, _ = eng.decide(req)
-                    eng.sessions = cache
+                    try:
+                        off, _ = eng.decide(req)
+                    finally:
+                        eng.sessions = cache
                     on, _ = eng.decide(req)
                 except ValueError:
-                    eng.sessions = cache
                     continue
                 for name in off.answers:
                     sess.add(_probs(off.answers[name]), _probs(on.answers[name]), off.answers[name] == on.answers[name])
@@ -201,7 +203,10 @@ def add_parser(sub) -> None:
     v.add_argument("--quantize", choices=("fp8", "int8"), default=None,
                    help="check the quantized model the server runs, as serve --quantize does")
     v.add_argument("--batch-invariant", action="store_true", help="check the batch-invariant mode, bit for bit")
-    v.add_argument("--session-cache-gb", type=_cache_size, default=0.0, help="also check the session cache, this large (GiB or auto)")
+    v.add_argument("--session-cache-gb", type=_cache_size, default=0.0,
+                   help="runtime pool budget per GPU on managed CUDA backbones, session cache size elsewhere (GiB or auto)")
+    v.add_argument("--prefix-tree", dest="experimental_prefix_tree", action="store_true",
+                   help="check prefix reuse on supported models")
     v.set_defaults(func=run)
 
 # SPDX-License-Identifier: Apache-2.0

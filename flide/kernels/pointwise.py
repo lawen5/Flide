@@ -36,12 +36,20 @@ def _rms_kernel(X, D, W, H_OUT, Y, N, sx, sd, sh, sy, eps, ADD: tl.constexpr, OF
     tl.store(Y + row * sy + cols, (xf * inv * w).to(Y.dtype.element_ty), mask=m)
 
 
-def rms_norm(x, w, eps: float, residual=None, offset: bool = True, dtype=None):
+def rms_norm(x, w, eps: float, residual=None, offset: bool = True, dtype=None, *, inplace=False):
     """y = RMSNorm(x [+ residual]) with weight (1 + w) when `offset` (Qwen3.5's zero-centred norm), else w; y in
-    `dtype` (x's by default). With a residual, returns (x + residual, y)."""
+    `dtype` (x's by default). With a residual, returns (x + residual, y).
+    Inference callers may surrender both inputs. The kernel loads both rows
+    before writing the sum to x and the normalized output to residual.
+    """
     T, N = x.shape
-    y = torch.empty_like(x) if dtype is None else torch.empty_like(x, dtype=dtype)
-    h = torch.empty_like(x) if residual is not None else x
+    if (inplace and residual is not None and residual.dtype == (dtype or x.dtype)
+            and x.shape == residual.shape and x.is_contiguous() and residual.is_contiguous()
+            and x.untyped_storage() is not residual.untyped_storage()):
+        h, y = x, residual
+    else:
+        y = torch.empty_like(x, dtype=dtype)
+        h = torch.empty_like(x) if residual is not None else x
     if T:
         d = residual if residual is not None else x
         _rms_kernel[(T,)](x, d, w, h, y, N, x.stride(0), d.stride(0), h.stride(0), y.stride(0), eps,
@@ -59,10 +67,10 @@ def _swiglu_kernel(GU, OUT, N, sg, so, BLOCK: tl.constexpr):
     tl.store(OUT + row * so + cols, (a / (1.0 + tl.exp(-a)) * b).to(OUT.dtype.element_ty), mask=m)
 
 
-def swiglu(gu, n: int):
+def swiglu(gu, n: int, scratch=torch):
     """silu(gu[:, :n]) * gu[:, n:]."""
     T = gu.shape[0]
-    out = torch.empty(T, n, device=gu.device, dtype=gu.dtype)
+    out = scratch.empty(T, n, device=gu.device, dtype=gu.dtype)
     if T:
         B = 1024
         _swiglu_kernel[(T, triton.cdiv(n, B))](gu, out, n, gu.stride(0), out.stride(0), BLOCK=B, num_warps=4)
@@ -190,10 +198,10 @@ def qk_norm_rope(q, k, cos, sin, wq, wk, eps: float):
     return norm_rope(q, cos, sin, wq, eps), norm_rope(k, cos, sin, wk, eps)
 
 
-def norm_rope(x, cos, sin, w, eps: float):
+def norm_rope(x, cos, sin, w, eps: float, scratch=torch):
     """`qk_norm_rope` for one of the two: x [t, heads, hd], cos and sin [t, r]."""
     T, N, HD = x.shape
-    out = torch.empty(T, N, HD, device=x.device, dtype=x.dtype)
+    out = scratch.empty(T, N, HD, device=x.device, dtype=x.dtype)
     if T:
         BT = max(1, 2048 // _p2(HD))
         _qk_kernel[(triton.cdiv(T, BT), N)](x, cos, sin, w, out, T, HD, cos.shape[-1], x.stride(0), x.stride(1),
@@ -213,11 +221,11 @@ def _gate_kernel(O, G, OUT, T, HD, so_t, so_h, sg_t, sg_h, sout_t, BT: tl.conste
     tl.store(OUT + t[:, None] * sout_t + h * HD + d[None, :], (o / (1.0 + tl.exp(-g))).to(OUT.dtype.element_ty), mask=m)
 
 
-def gate(o, g):
+def gate(o, g, scratch=torch):
     """o [t, heads, hd] times sigmoid(g [t, heads, hd]) -> [t, heads * hd]; both may be strided views with a
     contiguous last dimension (the gate is interleaved with q in the projection output)."""
     T, H, HD = o.shape
-    out = torch.empty(T, H * HD, device=o.device, dtype=g.dtype)
+    out = scratch.empty(T, H * HD, device=o.device, dtype=g.dtype)
     if T:
         BT = max(1, 2048 // _p2(HD))
         _gate_kernel[(triton.cdiv(T, BT), H)](o, g, out, T, HD, o.stride(0), o.stride(1), g.stride(0), g.stride(1),

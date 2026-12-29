@@ -125,18 +125,22 @@ class PackedBatch:
         return int(self.input_ids.shape[0])
 
 
-def pack(jobs: Sequence[Job], device) -> PackedBatch:
+# Four int64 columns and four int32 range endpoints in one host-to-device copy.
+PACKED_INPUT_BYTES = 4 * 8 + 4 * 4
+
+
+def pack(jobs: Sequence[Job], device, *, indexed_context=False, input_buffer=None) -> PackedBatch:
     """`jobs` as one stream on `device`, in the order the module docstring shows. ValueError for a job it cannot
     pack: an empty prefix or branch, a resume outside the prefix, a session with images or with block attention, set
     segments that do not rise to the end of the prefix, branch media outside its branch, or prefix media outside the
     part of the prefix it computes."""
-    bounds = []
+    bounds, marks = [], {}
     for j, job in enumerate(jobs):
         if not job.prefix or not job.suffixes or any(len(s) == 0 for s in job.suffixes):
             raise ValueError(f"job {j} needs a non-empty prefix and non-empty suffixes")
         P = len(job.prefix)
-        if not 0 <= job.start < P or (job.start > 0) != (job.resume is not None):
-            raise ValueError(f"job {j}: resume start {job.start} needs a saved state and must be inside its {P} prefix tokens")
+        if not 0 <= job.start <= P or (job.start > 0) != (job.resume is not None):
+            raise ValueError(f"job {j}: resume start {job.start} needs a saved state and cannot exceed its {P} prefix tokens")
         if (job.start or job.marks) and (job.positions is not None or job.offset or job.vision is not None):
             raise ValueError(f"job {j}: sessions take text-only prefixes")
         if (job.blocks or job.prefix_two_way or job.segments) and (job.start or job.marks):
@@ -149,19 +153,29 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
         if job.prefix_media is not None and any(a < job.start or rows < 1 or a + rows > P
                                                 for a, rows in job.prefix_media[0]):
             raise ValueError(f"job {j}: prefix media outside its prefix tokens {job.start} to {P}")
-        bounds.append([job.start] + sorted({m for m in job.marks if job.start < m < P}) + [P])
-    split = any(len(b) > 2 or b[0] > 0 for b in bounds)
+        # A terminal snapshot uses the last level directly. On exact hits its
+        # zero-length slot carries the resumed state to the branches.
+        ends = sorted({m for m in job.marks if job.start < m <= P})
+        if ends:
+            marks[j] = tuple(ends)
+        bounds.append([job.start, *ends] if ends and ends[-1] == P else [job.start, *ends, P])
+    split = bool(marks) or any(b[0] > 0 for b in bounds)
     ctx_start, at = [], 0
     for job in jobs:
         ctx_start.append(at)
         at += len(job.prefix)
     # per-token columns, filled slice by slice (lists of Python ints are slow to turn into tensors)
     T = sum(job.tokens for job in jobs)
-    ids = np.empty(T, np.int64)
-    pos = np.empty(T, np.int64)
-    job_of = np.empty(T, np.int64)
-    branch_of = np.empty(T, np.int64)
-    ranges = np.empty((T, 4), np.int64)
+    if input_buffer is not None:
+        columns = np.empty((PACKED_INPUT_BYTES // 8, T), np.int64)
+        ids, pos, job_of, branch_of = columns[:4]
+        ranges = columns[4:].view(np.int32).reshape(T, 4)
+    else:
+        ids = np.empty(T, np.int64)
+        pos = np.empty(T, np.int64)
+        job_of = np.empty(T, np.int64)
+        branch_of = np.empty(T, np.int64)
+        ranges = np.empty((T, 4), np.int64)
     n = 0
     # stream index of every prefix position in the stream, per job: (lo, hi, stream lo) per segment
     segs: list[list[tuple[int, int, int]]] = [[] for _ in jobs]
@@ -187,7 +201,7 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
             n += m
             lens.append(m)
             owners.append(j)
-            if k + 2 < len(bounds[j]):   # the segment ends at a mark, not at the end of the prefix
+            if e in marks.get(j, ()):
                 ends.append((len(owners) - 1, j, e))
         cu = [0]
         for m in lens:
@@ -296,22 +310,36 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
     if split:
         plen = np.array([len(job.prefix) for job in jobs], np.int64)
         starts = np.array(ctx_start, np.int64)
-        index = starts[job_of[:n_prefix]] + pos[:n_prefix]
-        cjob = np.repeat(np.arange(len(jobs)), plen)
-        cpos = np.arange(at) - np.repeat(starts, plen)
-        ctx = {"len": at, "start": ctx_start, "P": plen.tolist(), "index": arr(index),
-               "meta": (arr(cjob, np.int32), torch.full((at,), -1, dtype=torch.int32, device=device), arr(cpos, np.int32))}
+        ctx = {"len": at, "start": ctx_start, "P": plen.tolist(), "meta": None, "segments": segs}
+        # Indexed Qwen attention uses exact query ranges and a physical
+        # address table. It never reads per-key job, branch or position.
+        if not indexed_context:
+            index = starts[job_of[:n_prefix]] + pos[:n_prefix]
+            cjob = np.repeat(np.arange(len(jobs)), plen)
+            cpos = np.arange(at) - np.repeat(starts, plen)
+            ctx["index"] = arr(index)
+            ctx["meta"] = (arr(cjob, np.int32), torch.full((at,), -1, dtype=torch.int32, device=device),
+                           arr(cpos, np.int32))
     cu_p = levels[0]["cu_list"] if len(levels) == 1 else [0]
-    return PackedBatch(input_ids=arr(ids), positions=arr(pos), job=arr(job_of), branch=arr(branch_of),
+    if input_buffer is not None:
+        # All returned views expire with this forward's workspace lease.
+        data = input_buffer.view(torch.int64).view(columns.shape)
+        data.copy_(torch.from_numpy(columns))
+        input_ids, positions, job, branch = data[:4].unbind()
+        key_ranges = data[4:].view(torch.int32).view(T, 4)
+    else:
+        input_ids, positions, job, branch = arr(ids), arr(pos), arr(job_of), arr(branch_of)
+        key_ranges = arr(ranges, np.int32)
+    return PackedBatch(input_ids=input_ids, positions=positions, job=job, branch=branch,
                        cu_prefix=t(cu_p), cu_suffix=t(cu_s),
                        cu_prefix_cpu=torch.tensor(cu_p, dtype=torch.long), cu_suffix_cpu=torch.tensor(cu_s, dtype=torch.long),
                        branch_job=t(branch_job), reads={k: t(v) for k, v in gather.items()},
                        groups=list(groups.values()), n_prefix_tokens=n_prefix, n_jobs=len(jobs), n_branches=b,
-                       key_ranges=arr(ranges, np.int32), pos3=pos3,
+                       key_ranges=key_ranges, pos3=pos3,
                        set_ranges=None if set_ranges is None else arr(set_ranges, np.int32),
                        vision=[j.vision for j in jobs if j.vision is not None], levels=levels, ctx=ctx,
                        resumes=[(j, job.resume, job.start) for j, job in enumerate(jobs) if job.start],
-                       marks={j: tuple(bounds[j][1:-1]) for j in range(len(jobs)) if len(bounds[j]) > 2},
+                       marks=marks,
                        jobs=list(jobs), attn_runs=runs(ranges, by_row=True),
                        media_rows=t(media_rows) if media_rows else None, media=media)
 

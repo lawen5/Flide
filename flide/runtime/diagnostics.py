@@ -27,6 +27,20 @@ def diagnostics(engine, *, memory_details: bool = False) -> dict:
     name = str(backbone.device)
     memory = {"device": name, "sampled_at": time.time(), "available": False}
     result = {"memory": memory, "cuda_graphs": graph_stats}
+    hits = getattr(engine, "hit_graphs", None)
+    if hits is not None:
+        graph_stats.update(hit_graphs=len(hits.graphs), hit_replays=hits.replays)
+    workspace = getattr(backbone, "layer_workspace", None)
+    if workspace is not None:
+        memory["layer_workspace"] = workspace.stats()
+    store = getattr(getattr(engine, "sessions", None), "store", None)
+    if store is not None and hasattr(store, "stats"):
+        memory["kv_store"] = store.stats()
+    state_pool = getattr(engine, "state_pool", None) or getattr(engine, "runtime_pool", None)
+    if state_pool is not None:
+        memory["state_pool"] = state_pool.stats()
+    if getattr(engine, "pool_profile", None) is not None:
+        memory["pool_profile"] = dict(engine.pool_profile)
     manager = getattr(engine, "memory_manager", None)
     if manager is not None:
         memory["id_manager"] = manager.stats()

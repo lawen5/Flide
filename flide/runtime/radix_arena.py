@@ -22,8 +22,10 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 
+from .. import settings
 from ..states import PAGE, ArenaRows, Entry, _bytes
 from .tree_plan import hash_blocks
+from .memory.checkpoint import PrefixCheckpoint, commit_marks
 
 DUMP_PAGE = 0          # page 0 is reserved for padding/unused writes and is never allocated
 PROTECTED = 0.75       # protected segment share of total byte budget (mirrors runtime/session.py)
@@ -40,6 +42,12 @@ def _normalize_media_keys(
     if isinstance(media_keys, dict):
         return tuple(bytes(media_keys.get(i, b"")) for i in range(n_blocks))
     return tuple(bytes(media_keys[i]) if i < len(media_keys) else b"" for i in range(n_blocks))
+
+
+def _discard_marks(marks):
+    for state in marks.values():
+        if isinstance(state, PrefixCheckpoint):
+            state.discard()
 
 
 def _cast_mark_state(state: Any, dtype_name: str):
@@ -244,6 +252,7 @@ class PinHandle:
     mark_state: Any
     mark_node: RadixNode | None = None
     released: bool = False
+    verified_tokens: int = 0
 
 
 @dataclass
@@ -317,6 +326,7 @@ class RadixKVArena:
         dtype=None,
         page_bytes: int | None = None,
         record_steps: bool = False,
+        final_only: bool = False,
     ):
         if mark_dtype not in ("fp32", "bf16"):
             raise ValueError(f"session_mark_dtype must be 'fp32' or 'bf16', got {mark_dtype!r}")
@@ -328,6 +338,10 @@ class RadixKVArena:
         self._budget = max(0, int(budget_bytes))
         self.page_size = int(page_size)
         self.min_tokens = int(min_tokens)
+        self.final_only = final_only
+        # Text endpoints inside a page: leaf id -> (length, preceding digest, tail, terminal digest).
+        # Only the trie key is padded. The owned KV and the checkpoint stay exact.
+        self._partial_ends: dict[int, tuple[int, bytes, bytes, bytes]] = {}
         self.stride = int(stride)
         self.margin = int(margin)
         self.mark_dtype = mark_dtype
@@ -368,8 +382,10 @@ class RadixKVArena:
         self.used_kv_bytes = 0
         self.used_payload_bytes = 0
         self.used_mark_bytes = 0
+        self.shared_kv_bytes = 0
         self.hits = 0
         self.misses = 0
+        self.queried_tokens = 0
         self.saved_tokens = 0
         self.evictions = 0
         self.replaced = 0
@@ -488,15 +504,23 @@ class RadixKVArena:
         self.store = store
         self.set_budget(store.capacity)
 
+    @_with_id_lock
     def reserve(self, need: dict, keep=()):
         """SessionCache-compatible reserve(need, keep=()) against an attached KVArena store."""
         if self.store is None:
             return None
+        if hasattr(self.store, "fits") and not self.store.fits(need):
+            return None
+        self.reap_events()
         skip = self.pinned | {id(e) for e in keep if e is not None}
         while True:
             rows = self.store.alloc(need)
             if rows is not None:
-                return ArenaRows(self.store, rows)
+                try:
+                    return ArenaRows(self.store, rows)
+                except BaseException:
+                    self.store.free(rows)
+                    raise
             if not self._evict_one_leaf(skip_compat_ids=skip):
                 return None
 
@@ -536,7 +560,7 @@ class RadixKVArena:
 
     @property
     def used(self) -> int:
-        return self.used_kv_bytes + self.used_payload_bytes + self.used_mark_bytes
+        return self.used_kv_bytes + self.used_payload_bytes + self.used_mark_bytes - self.shared_kv_bytes
 
     @property
     def capacity(self) -> int:
@@ -682,13 +706,17 @@ class RadixKVArena:
         else:
             self._pending_unpins.append((event, handle))
 
-    def _pop_evictable_leaf(self, skip_compat_ids: set[int]) -> RadixNode | None:
+    def _pop_evictable_leaf(self, skip_compat_ids: set[int], *, state_only=False) -> RadixNode | None:
         """Pop the LRU unpinned leaf not blocked by `skip_compat_ids` (probation first, then protected)."""
         for nid, node in list(self._probation.items()):
+            if state_only and not any(isinstance(s, PrefixCheckpoint) and s.idle() for s in node.mark_states.values()):
+                continue
             if not (skip_compat_ids and (node.compat_entry_ids & skip_compat_ids)):
                 del self._probation[nid]
                 return node
         for nid, node in list(self._protected.items()):
+            if state_only and not any(isinstance(s, PrefixCheckpoint) and s.idle() for s in node.mark_states.values()):
+                continue
             if not (skip_compat_ids and (node.compat_entry_ids & skip_compat_ids)):
                 del self._protected[nid]
                 self._protected_bytes = max(0, self._protected_bytes - node.total_bytes)
@@ -697,6 +725,9 @@ class RadixKVArena:
 
     def _find_backing_kv(self, node: RadixNode, pos: int):
         """Return a valid KV payload covering `[0:pos]` for `node` in compat mode (direct or sliced from descendant)."""
+        mark = node.mark_states.get(pos)
+        if isinstance(mark, PrefixCheckpoint):
+            return {}  # KV block IDs are owned by the same lease as the recurrent state.
         if node.kv_payload is not None:
             return node.kv_payload
         if self.store is not None:
@@ -743,6 +774,7 @@ class RadixKVArena:
             self._drop_node_payload(parent)
             if self.store is not None and parent.mark_states:
                 mb = parent.mark_bytes
+                _discard_marks(parent.mark_states)
                 parent.mark_states.clear()
                 parent.mark_bytes = 0
                 self.used_mark_bytes = max(0, self.used_mark_bytes - mb)
@@ -751,11 +783,11 @@ class RadixKVArena:
             self.replaced += 1
 
     @_with_id_lock
-    def _evict_one_leaf(self, skip_compat_ids: set[int] | None = None) -> bool:
+    def _evict_one_leaf(self, skip_compat_ids: set[int] | None = None, *, state_only=False) -> bool:
         """Evict one unpinned leaf node in O(1) (probation LRU first, then protected LRU)."""
         self.reap_events()
         skip = self.pinned if skip_compat_ids is None else (self.pinned | skip_compat_ids)
-        victim = self._pop_evictable_leaf(skip)
+        victim = self._pop_evictable_leaf(skip, state_only=state_only)
         if victim is None:
             return False
         assert victim.is_leaf and victim.pin_count == 0
@@ -783,6 +815,7 @@ class RadixKVArena:
                     self.used_payload_bytes += pb
                 else:
                     mb = parent.mark_bytes
+                    _discard_marks(parent.mark_states)
                     parent.mark_states.clear()
                     parent.mark_bytes = 0
                     self.used_mark_bytes = max(0, self.used_mark_bytes - mb)
@@ -799,7 +832,9 @@ class RadixKVArena:
         self.used_kv_bytes = max(0, self.used_kv_bytes - victim.kv_bytes)
         self.used_payload_bytes = max(0, self.used_payload_bytes - victim.payload_bytes)
         self.used_mark_bytes = max(0, self.used_mark_bytes - victim.mark_bytes)
+        self._partial_ends.pop(victim.node_id, None)
         victim.pages.clear()
+        _discard_marks(victim.mark_states)
         victim.mark_states.clear()
         victim.kv_payload = None
         victim.compat_entry_ids.clear()
@@ -807,6 +842,29 @@ class RadixKVArena:
         if parent is not None and parent is not self.root and parent.is_leaf and parent.pin_count == 0:
             self._enqueue_leaf(parent)
         return True
+
+    @_with_id_lock
+    def evict_state(self) -> bool:
+        if self._evict_one_leaf(state_only=True):
+            return True
+        # Splits can leave every remaining mark on internal edges. Walk ancestors in
+        # leaf SLRU order and revoke just one idle mark, retaining KV and descendants.
+        seen = set()
+        for queue in (self._probation, self._protected):
+            for leaf in queue.values():
+                node = leaf.parent
+                while node is not self.root and node.node_id not in seen:
+                    seen.add(node.node_id)
+                    if not node.pin_count and not (node.compat_entry_ids & self.pinned):
+                        for pos, mark in node.mark_states.items():
+                            if isinstance(mark, PrefixCheckpoint) and mark.idle():
+                                mark.discard()
+                                del node.mark_states[pos]
+                                node.mark_bytes -= mark.arena_bytes
+                                self.used_mark_bytes -= mark.arena_bytes
+                                return True
+                    node = node.parent
+        return False
 
     def reserve_pages(self, n_pages: int, extra_bytes: int = 0, extra_mark_bytes: int = 0) -> list[int] | None:
         """Allocate `n_pages` physical pages (all >= 1) plus byte headroom for marks/payloads; None when they do not fit
@@ -851,11 +909,40 @@ class RadixKVArena:
 
     # ---- Patricia match, pin, and logarithmic edge-splitting insert -----------------------------
 
-    def _traverse(
+    def _traverse(self, tokens, media_keys=None, precomputed_hashes=None):
+        if not self.final_only or media_keys or self._pool_mode:
+            return self._walk(tokens, media_keys, precomputed_hashes)
+        arr = np.asarray(tokens, dtype=np.int32)
+        if len(arr) < self.min_tokens or not self.root.children:
+            return None, 0, [], 0, None, None
+        hashes = precomputed_hashes if precomputed_hashes is not None else hash_blocks(arr, self.page_size)
+        best = self._walk(arr, None, hashes, include_end=True)
+        if best[3] == len(arr):
+            return best
+        # An extension replaces the padding of a terminal page. Filter by the
+        # previous page digest and suffix, then verify the complete trie path.
+        for pos, prev, tail, digest in self._partial_ends.values():
+            if settings.batch_invariant and pos < len(arr):
+                continue
+            if not best[3] < pos <= len(arr):
+                continue
+            page = pos // self.page_size
+            if prev != (hashes[page - 1] if page else b""):
+                continue
+            if arr[page * self.page_size:pos].tobytes() != tail:
+                continue
+            padded = np.pad(arr[:pos], (0, -pos % self.page_size), constant_values=-1)
+            hit = self._walk(padded, precomputed_hashes=[*hashes[:page], digest], include_end=True)
+            if hit[3] == pos:
+                best = (hit[0], pos, hit[2], *hit[3:])
+        return best
+
+    def _walk(
         self,
         tokens: Sequence[int] | np.ndarray,
         media_keys: dict[int, bytes] | Sequence[bytes] | None = None,
         precomputed_hashes: Sequence[bytes] | None = None,
+        include_end: bool = False,
     ) -> tuple[RadixNode | None, int, list[int], int, Any, RadixNode | None]:
         """Walk compressed Patricia edges verifying BOTH 128-bit digests and exact token + media equality."""
         arr = (
@@ -864,7 +951,7 @@ class RadixKVArena:
             else np.asarray(tokens, dtype=np.int32)
         )
         n_tok = len(arr)
-        max_blocks = max(0, (n_tok - 1) // self.page_size)
+        max_blocks = max(0, (n_tok - int(not include_end)) // self.page_size)
         if max_blocks == 0 or not self.root.children:
             return None, 0, [], 0, None, None
 
@@ -936,6 +1023,30 @@ class RadixKVArena:
 
         return deepest, matched_blocks * self.page_size, pages, last_mark_pos, last_mark_state, last_mark_node
 
+    @_with_id_lock
+    def peek_state(self, tokens, precomputed_hashes=None):
+        """Inspect the resumable text checkpoint without touching LRU, pins or hit metrics."""
+        return self._traverse(tokens, precomputed_hashes=precomputed_hashes)[4]
+
+    @_with_id_lock
+    def peek_grouped(self, tokens, precomputed_hashes=None):
+        """Return a candidate row owner. Only reservation grants a read pin."""
+        _, _, _, pos, _, node = self._traverse(tokens, precomputed_hashes=precomputed_hashes)
+        return pos, node
+
+    @_with_id_lock
+    def pin_grouped(self, node):
+        """Protect grouped KV from eviction across all graph and packed launches in a round."""
+        try:
+            RadixPrefixPolicy(self).validate(node)
+        except ValueError:
+            return None
+        if not isinstance(node.kv_payload, ArenaRows) or not node.kv_payload.rows:
+            return None
+        self._pin_chain_to_root(node)
+        return PinHandle(node, node.depth_tokens, [], 0, None)
+
+    @_with_id_lock
     def peek(
         self,
         tokens: Sequence[int] | np.ndarray,
@@ -965,9 +1076,11 @@ class RadixKVArena:
             tokens, media_keys=media_keys, precomputed_hashes=precomputed_hashes
         )
         effective_tok = mark_pos if (require_mark and mark_pos > 0) else (0 if require_mark else matched_tok)
+        self.queried_tokens += len(tokens)
         if effective_tok == 0 or deepest is None:
             self.misses += 1
-            return PinHandle(deepest_node=None, matched_tokens=0, pages=[], mark_pos=0, mark_state=None, released=True)
+            return PinHandle(deepest_node=None, matched_tokens=0, pages=[], mark_pos=0, mark_state=None, released=True,
+                             verified_tokens=matched_tok)
 
         pin_target = mark_node if (require_mark and mark_node is not None) else deepest
         effective_pages = pages[: effective_tok // self.page_size]
@@ -986,6 +1099,7 @@ class RadixKVArena:
             mark_pos=mark_pos,
             mark_state=_restore_mark_state(mark_state),
             mark_node=mark_node,
+            verified_tokens=matched_tok,
         )
 
     def _own_payload(self, payload, counter="radix_kv_clone"):
@@ -1034,7 +1148,11 @@ class RadixKVArena:
         norm_marks: dict[int, Any] = {}
         if mark_states:
             for mpos, mval in mark_states.items():
-                if 0 < mpos <= len(arr) and mpos % self.page_size == 0:
+                if 0 < mpos <= len(arr) and (mpos % self.page_size == 0 or (
+                    self.final_only and not self._pool_mode
+                    and (isinstance(mval, PrefixCheckpoint) or isinstance(kv_payload, ArenaRows))
+                    and 0 < len(arr) - mpos < self.page_size and np.all(arr[mpos:] == -1)
+                )):
                     state = _cast_mark_state(mval, self.mark_dtype)
                     norm_marks[mpos] = self._own_payload(state, "radix_mark_clone")
 
@@ -1081,6 +1199,25 @@ class RadixKVArena:
         if pending_split is not None:
             node = self._split_edge(*pending_split)
 
+        # Stage pooled marks across existing edges and the new leaf. A publication failure
+        # must not leave dangling marks in an ancestor or strand the new leaf's KV pages.
+        pending = []
+        pending_bytes = 0
+
+        def publish_pending(leaf_marks=()):
+            try:
+                commit_marks([mark for _, _, mark in pending] + list(leaf_marks))
+            except BaseException:
+                _free_kv_payload(kv_payload)
+                raise
+            for target, pos, mark in pending:
+                target.mark_states[pos] = mark
+                target.mark_bytes += mark.arena_bytes
+                self.used_mark_bytes += mark.arena_bytes
+                if target.node_id in self._protected:
+                    self._protected_bytes += mark.arena_bytes
+                    self._demote_protected(keep_id=target.node_id)
+
         # Attach any new mark states landing on already-present prefix nodes.
         if norm_marks and b_idx > 0:
             cur: RadixNode | None = node
@@ -1094,7 +1231,8 @@ class RadixKVArena:
                         # unless we can safely slice owned KV (or a dict-KV descendant already backs it).
                         sliced_kv = None
                         sliced_pb = 0
-                        if not self._pool_mode and cur.kv_payload is None:
+                        owns_kv = isinstance(mval, PrefixCheckpoint)
+                        if not owns_kv and not self._pool_mode and cur.kv_payload is None:
                             if self._find_backing_kv(cur, mpos) is None:
                                 sliced_kv = _slice_kv_payload(kv_payload, hi_tok, clone=True)
                                 if sliced_kv is None:
@@ -1103,8 +1241,13 @@ class RadixKVArena:
                                 if self.memory_profile is not None:
                                     self.memory_profile.copies["radix_kv_clone"] += sliced_pb
                         mb = _bytes(mval)
-                        need_extra = mb + sliced_pb
-                        if self.used + need_extra <= self._budget:
+                        need_extra = mb + sliced_pb - (mval.pool.duplicate_bytes(mval) if owns_kv else 0)
+                        if self.used + pending_bytes + need_extra <= self._budget:
+                            if owns_kv:
+                                pending.append((cur, mpos, mval))
+                                pending_bytes += need_extra
+                                del norm_marks[mpos]
+                                continue
                             if sliced_kv is not None:
                                 cur.kv_payload = sliced_kv
                                 cur.payload_bytes = sliced_pb
@@ -1112,7 +1255,7 @@ class RadixKVArena:
                             cur.mark_states[mpos] = mval
                             cur.mark_bytes += mb
                             self.used_mark_bytes += mb
-                            added += need_extra
+                            added += mb + sliced_pb
                             del norm_marks[mpos]
                 if added and cur.node_id in self._protected:
                     self._protected_bytes += added
@@ -1120,6 +1263,11 @@ class RadixKVArena:
                 cur = cur.parent
 
         if b_idx >= n_blocks:
+            try:
+                publish_pending()
+            except BaseException:
+                _release_unused()
+                raise
             if kv_payload is not None:
                 # a node a longer cached prefix runs through reads its keys and values from there (_find_backing_kv)
                 if (node.kv_payload is None and not self.layer_shapes
@@ -1151,6 +1299,8 @@ class RadixKVArena:
         rem_blocks = n_blocks - b_idx
         rem_marks = {p: v for p, v in norm_marks.items() if p > b_idx * self.page_size}
         rem_mark_bytes = sum(_bytes(v) for v in rem_marks.values())
+        new_mark_bytes = pending_bytes + rem_mark_bytes - sum(v.pool.duplicate_bytes(v) for v in rem_marks.values()
+                                              if isinstance(v, PrefixCheckpoint))
         payload_b = _bytes(kv_payload) if (kv_payload is not None and not self.layer_shapes) else 0
 
         # Pin the target parent chain BEFORE reserving/evicting so eviction can NEVER detach `node`!
@@ -1169,7 +1319,7 @@ class RadixKVArena:
                     raise ValueError(f"page ID out of range: max_pages={self.max_pages}")
                 if len(new_pages) != rem_blocks:
                     raise ValueError(f"expected {rem_blocks} pages for uncached suffix, got {len(new_pages)}")
-                need_total = kv_b + payload_b + rem_mark_bytes
+                need_total = kv_b + payload_b + new_mark_bytes
                 if need_total > self._budget:   # (a budget of 0 keeps nothing)
                     _release_unused()
                     return None
@@ -1177,38 +1327,38 @@ class RadixKVArena:
                     if not self._evict_one_leaf():
                         _release_unused()
                         return None
-                if new_pages and not pages_reserved and self.record_steps:
-                    self._step_ops.extend(new_pages)
             else:
-                new_pages = self.reserve_pages(rem_blocks, extra_bytes=payload_b, extra_mark_bytes=rem_mark_bytes)
+                new_pages = self.reserve_pages(rem_blocks, extra_bytes=payload_b, extra_mark_bytes=new_mark_bytes)
                 if new_pages is None:
                     return None
-            try:   # once there is room, before the trie changes
+            try:
                 kept = self._own_payload(kv_payload)
+                seg = "protected" if promoted else "probation"
+                leaf = RadixNode(
+                    node_id=self._next_id,
+                    parent=node,
+                    edge_tokens=arr[b_idx * self.page_size :].copy(),
+                    edge_hashes=tuple(hashes[b_idx:]),
+                    edge_media_keys=mkeys[b_idx:],
+                    pages=new_pages,
+                    kv_bytes=kv_b,
+                    mark_states=rem_marks,
+                    mark_bytes=rem_mark_bytes,
+                    kv_payload=kept,
+                    payload_bytes=payload_b,
+                    segment=seg,
+                )
+                publish_pending(rem_marks.values())
             except BaseException:
                 if pages is None:
                     self.release_reserved_pages(new_pages)
                 _release_unused()
                 raise
 
+            if pages is not None and not pages_reserved and self.record_steps:
+                self._step_ops.extend(new_pages)
             if node is not self.root and node.is_leaf:
                 self._dequeue_leaf(node)
-
-            seg = "protected" if promoted else "probation"
-            leaf = RadixNode(
-                node_id=self._next_id,
-                parent=node,
-                edge_tokens=arr[b_idx * self.page_size :].copy(),
-                edge_hashes=tuple(hashes[b_idx:]),
-                edge_media_keys=mkeys[b_idx:],
-                pages=new_pages,
-                kv_bytes=kv_b,
-                mark_states=rem_marks,
-                mark_bytes=rem_mark_bytes,
-                kv_payload=kept,
-                payload_bytes=payload_b,
-                segment=seg,
-            )
             self._next_id += 1
             node.children[leaf.edge_hashes[0]] = leaf
             self.used_kv_bytes += kv_b
@@ -1248,6 +1398,7 @@ class RadixKVArena:
             # from go.
             dropped_mb = sum(_bytes(v) for v in mid_marks.values())
             self.used_mark_bytes = max(0, self.used_mark_bytes - dropped_mb)
+            _discard_marks(mid_marks)
             mid_marks = {}
 
         mid_mark_bytes = sum(_bytes(v) for v in mid_marks.values())
@@ -1359,6 +1510,14 @@ class RadixKVArena:
     def mark(self, n_prefix: int, start: int = 0) -> int | None:
         if n_prefix < self.min_tokens:
             return None
+        if self.final_only:
+            return n_prefix if start < n_prefix else None
+        return self.aligned_mark(n_prefix, start)
+
+    def aligned_mark(self, n_prefix: int, start: int = 0) -> int | None:
+        """Media and paged tree paths must resume at complete page boundaries."""
+        if n_prefix < self.min_tokens:
+            return None
         m = (n_prefix - self.margin) // self.stride * self.stride
         return m if start < m < n_prefix else None
 
@@ -1368,6 +1527,8 @@ class RadixKVArena:
         m = self.mark(n_prefix, start)
         if m is None:
             return ()
+        if self.final_only:
+            return (m,)
         out = [m]
         prev = m - self.stride
         if prev > start:
@@ -1376,7 +1537,12 @@ class RadixKVArena:
 
     @_with_id_lock
     def match(self, tokens, media_keys=None, precomputed_hashes=None) -> tuple[Entry | None, int]:
-        """SessionCache-compatible match returning `(Entry | None, start_pos)`."""
+        entry, pos, _ = self.match_boundary(tokens, media_keys, precomputed_hashes)
+        return entry, pos
+
+    @_with_id_lock
+    def match_boundary(self, tokens, media_keys=None, precomputed_hashes=None):
+        """Return the resumable state and the deeper verified token boundary, if any."""
         handle = self.match_and_pin(
             tokens,
             media_keys=media_keys,
@@ -1384,14 +1550,14 @@ class RadixKVArena:
             require_mark=True,
         )
         if handle.matched_tokens == 0 or handle.mark_node is None:
-            return None, 0
+            return None, 0, handle.verified_tokens
         mnode = handle.mark_node
         self._release_pin_now(handle)
         pos = handle.mark_pos
         kv = self._find_backing_kv(mnode, pos)
         if kv is None:
             if not self._pool_mode:
-                return None, 0
+                return None, 0, handle.verified_tokens
             kv = {"pages": list(handle.pages)}
         entry = Entry(list(tokens[:pos]), {pos: handle.mark_state}, kv)
         # Stable logical key so multiple requests hitting the same cached trunk share one resume group & K_pool!
@@ -1400,7 +1566,7 @@ class RadixKVArena:
         if mnode.compat_entry_ids:
             mnode.compat_entry_ids &= self.pinned
         mnode.compat_entry_ids.add(id(entry))
-        return entry, pos
+        return entry, pos, handle.verified_tokens
 
     @_with_id_lock
     def insert(self, entry: Entry, parent: Entry | None = None, media_keys=None, precomputed_hashes=None) -> None:
@@ -1408,8 +1574,15 @@ class RadixKVArena:
         if not entry.states:
             _free_kv_payload(entry.kv)
             return
+        tokens = entry.tokens
+        pos = len(tokens)
+        partial = (self.final_only and not media_keys and not self._pool_mode and pos % self.page_size
+                   and (isinstance(entry.states.get(pos), PrefixCheckpoint) or isinstance(entry.kv, ArenaRows)))
+        if partial:
+            tokens = np.pad(np.asarray(tokens, dtype=np.int32), (0, -pos % self.page_size), constant_values=-1)
+            precomputed_hashes = hash_blocks(tokens, self.page_size)
         res = self.insert_prefix(
-            entry.tokens,
+            tokens,
             mark_states=entry.states,
             kv_payload=entry.kv,
             media_keys=media_keys,
@@ -1419,6 +1592,11 @@ class RadixKVArena:
         if res is None:
             _free_kv_payload(entry.kv)
             return
+        if partial and pos in res.mark_states:
+            page = pos // self.page_size
+            prev = precomputed_hashes[page - 1] if page else b""
+            tail = tokens[page * self.page_size:pos].tobytes()
+            self._partial_ends[res.node_id] = (pos, prev, tail, precomputed_hashes[page])
         if res.compat_entry_ids:
             res.compat_entry_ids &= self.pinned
         res.compat_entry_ids.add(id(entry))
@@ -1431,8 +1609,10 @@ class RadixKVArena:
             n = stack.pop()
             if self._id_manager is not None:
                 self._id_manager.discard(n)
+            _discard_marks(n.mark_states)
             _free_kv_payload(n.kv_payload)
             stack.extend(n.children.values())
+        self._partial_ends.clear()
         self.root.children.clear()
         self._probation.clear()
         self._protected.clear()
@@ -1468,13 +1648,14 @@ class RadixKVArena:
             "entries": len(self._probation) + len(self._protected),
             "bytes": self.used,
             "kv_bytes": self.used_kv_bytes + self.used_payload_bytes,
-            "mark_bytes": self.used_mark_bytes,
+            "mark_bytes": self.used_mark_bytes - self.shared_kv_bytes,
             "free_pages": len(self.free_pages),
             "max_pages": self.max_pages,
             "probation": len(self._probation),
             "protected": len(self._protected),
             "hits": self.hits,
             "misses": self.misses,
+            "queried_tokens": self.queried_tokens,
             "saved_tokens": self.saved_tokens,
             "evictions": self.evictions,
             "splits": self.splits,

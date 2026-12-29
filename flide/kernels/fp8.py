@@ -133,13 +133,39 @@ class Fp8Weight:
         return (Fp8Weight(self.q[:n], self.scale[0, :n], None, self.out_dtype),
                 Fp8Weight(self.q[n:], self.scale[0, n:], None, self.out_dtype))
 
-    def scaled(self, xq: torch.Tensor, sx: torch.Tensor) -> torch.Tensor:
+    def scaled(self, xq: torch.Tensor, sx: torch.Tensor, *, out=None) -> torch.Tensor:
         """The product of rows already in float8 (xq, per-token scales sx) with the float8 rows of this weight."""
         if settings.batch_invariant:   # one summation order at any batch (kernels/fp8_invariant.py)
             from .fp8_invariant import mm_scaled
 
-            return mm_scaled(xq, sx, self.q, self.scale, self.out_dtype)
-        return torch._scaled_mm(xq, self.q.t(), scale_a=sx, scale_b=self.scale, out_dtype=self.out_dtype)
+            return mm_scaled(xq, sx, self.q, self.scale, self.out_dtype, out=out)
+        if out is not None and not out.is_contiguous():
+            raise ValueError("torch._scaled_mm requires a contiguous FP8 product output")
+        return torch._scaled_mm(xq, self.q.t(), scale_a=sx, scale_b=self.scale, out_dtype=self.out_dtype, out=out)
+
+    def into(self, x: torch.Tensor, out: torch.Tensor, *, scratch=None) -> None:
+        """Write the merged projection directly, including the small native gate tail."""
+        if not out.is_contiguous() or out.dtype != self.out_dtype:
+            out.copy_(self(x))
+            return
+        if x.stride(-1) != 1:
+            x = x.contiguous()
+        q, scale = quantize_tokens(x)
+        if self.tail is None:
+            self.scaled(q, scale, out=out)
+            return
+        # _scaled_mm can silently ignore a wider row stride on its output.
+        # Only the invariant kernel handles this column slice directly.
+        n = self.q.shape[0]
+        if settings.batch_invariant:
+            self.scaled(q, scale, out=out[:, :n])
+        elif scratch is not None:
+            with scratch.temporary(x.shape[0], n, device=x.device, dtype=self.out_dtype) as tmp:
+                self.scaled(q, scale, out=tmp)
+                out[:, :n].copy_(tmp)
+        else:
+            out[:, :n].copy_(self.scaled(q, scale))
+        out[:, n:].copy_(mm(x, self.tail))
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if x.stride(-1) != 1:

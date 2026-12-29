@@ -206,8 +206,8 @@ then rounds to BF16. This reduces intermediate storage and can change prediction
 
 | Option | What it does |
 |---|---|
-| `--session-cache-gb 40` | keeps the states of earlier requests, so an agent's next step reads only what is new |
-| `--prefix-tree` | runs a prefix that Qwen3.5 requests share once, as a tree (experimental) |
+| `--session-cache-gb 40` | sets a 40 GiB per-GPU [runtime pool budget](docs/memory-manager-zh.md) for CUDA Qwen2, Qwen3, Qwen3.5, Qwen4 and Gemma4. The default, 0 and `auto` use startup profiling |
+| `--prefix-tree` | enables cross-request prefix reuse on supported causal models (experimental). Qwen4 supports workspace planning only. On [Qwen3.5](docs/block-pool-zh.md) chunk history uses the same pool with caching on or off |
 | `--batch-invariant` | the same bits for a request whatever it is batched with, at some cost in speed |
 | `--quantize fp8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in FP8 on NVIDIA Ada, Hopper and Blackwell GPUs |
 | `--quantize int8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in int8 on NVIDIA Ampere and later GPUs and on AMD Instinct GPUs, with `--batch-invariant` the same bits at any load |
