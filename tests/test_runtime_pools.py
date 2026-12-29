@@ -156,6 +156,14 @@ def test_grouped_long_cold_forward_and_repeated_session_graph_merges(tmp_path, m
     assert eng.pool_profile["sample_tokens"] == eng.pool_profile["max_forward_tokens"] == 2048
     long = Plan([1] * 2047, [[2]], (Read(None),))
     assert eng.run_plans([long])[1]["tokens"] == 2048
+    short = Plan([1] * 1024, [[3]], (Read(None),))
+    blocks = eng.runtime_pool.stats()["kv_blocks"]
+    borrowed, stats = eng.run_plans([short])
+    assert stats["tokens"] == 1
+    assert eng.runtime_pool.stats()["kv_blocks"] == blocks
+    eng.flush_caches()
+    cold = eng.run_plans([short])[0]
+    torch.testing.assert_close(torch.tensor(borrowed), torch.tensor(cold), atol=1e-4, rtol=1e-4)
     for n, tails in [(512, [[5], [6]]), (1024, [[], [5], [6]])]:
         plans = [Plan([1] * n + tail, [[2]], (Read(None),)) for tail in tails]
         eng.flush_caches()
@@ -190,6 +198,12 @@ def test_attention_pool(tmp_path, kind, reuse, monkeypatch):
     assert first["tokens"] == 134 and second["tokens"] == (3 if reuse else 134)
     assert ws.input_uses >= 2 and ws.slices > ws.input_uses
     torch.testing.assert_close(torch.tensor(result), torch.tensor(ref), atol=1e-4, rtol=1e-4)
+    if not reuse:
+        repeated = Plan(plan.prefix, plan.suffixes, (Read(None, positions=(-1,) * 268),))
+        many, _ = eng.run_plans([repeated])
+        rows = torch.tensor(many)
+        torch.testing.assert_close(rows, torch.tensor(ref).expand_as(rows), atol=1e-4, rtol=1e-4)
+        assert not ws.misses and not ws.overflows
     if reuse:
         assert eng.sessions.store is pool.store
         assert pool.store._groups is eng.memory_manager.page_groups

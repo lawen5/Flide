@@ -401,7 +401,8 @@ class Qwen2(Backbone):
         q_width, k_width, v_width = self.qkv_widths
         q_heads, k_heads = q_width // self.head_dim, k_width // self.head_dim
         # The final readout only needs the attention and MLP outputs at its selected rows.
-        final_rows = reads[FINAL] if FINAL in reads and self.num_layers not in reads else None
+        final_rows = (reads[FINAL] if FINAL in reads and self.num_layers not in reads
+                      and reads[FINAL].numel() <= hidden.shape[0] else None)
         if final_rows is not None:
             read_ranges = ranges.index_select(1, final_rows)
             read_tiles = self._tiles(read_ranges, final_rows.numel())

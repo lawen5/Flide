@@ -60,11 +60,11 @@ class RequestPlan:
     packed: PackedLayout | None = None
     cumulative: PackedLayout | None = None
     kv_node: RadixNode | None = None
+    stream_blocks: int = 0
 
     @property
     def pooled_text(self):
-        # Graphs, live streams and media have their own routing.
-        return self.chunk is not None or self.packed is not None
+        return self.plan.stream is None and (self.chunk is not None or self.packed is not None)
 
 
 @dataclass(frozen=True, slots=True)

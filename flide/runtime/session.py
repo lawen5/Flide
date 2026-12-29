@@ -36,6 +36,7 @@ import argparse
 from collections import OrderedDict
 
 from ..states import PAGE, ArenaRows, Entry, KVArena, _bytes  # noqa: F401  (the session cache's entries)
+from .memory.checkpoint import StreamCheckpoint
 
 
 BLOCK = 64
@@ -389,16 +390,26 @@ class Streams:
         self.gone: OrderedDict = OrderedDict()   # key -> why it went
         self.used = 0
 
-    def get(self, key: str):
+    def get(self, key: str, *, touch=True):
         """(start, tokens, entry) of a held stream, None for a new key; ValueError for one that went."""
         if key in self.gone:
             raise ValueError(f"stream {key!r} {self.gone[key]}; open a new one")
         held = self.held.get(key)
-        if held is not None:
+        if held is not None and touch:
             self.held.move_to_end(key)
         return held
 
     def put(self, key: str, start: list, tokens: list, entry) -> None:
+        mark = entry.states.get(len(entry.tokens))
+        if isinstance(mark, StreamCheckpoint):
+            # Publish before replacing the previous snapshot. Its reader
+            # remains pinned until the current submission retires.
+            try:
+                mark.commit()
+            except BaseException:
+                mark.discard()
+                raise
+            mark.pool.streams = self
         self._drop(key, None)
         self.held[key] = (start, tokens, entry)
         self.used += entry.bytes
@@ -408,10 +419,22 @@ class Streams:
     def end(self, key: str) -> None:
         self._drop(key, "ended")
 
+    def evict_idle(self) -> bool:
+        for key, (_, _, entry) in self.held.items():
+            mark = entry.states.get(len(entry.tokens))
+            if isinstance(mark, StreamCheckpoint) and mark.idle():
+                self._drop(key, "went to make room in the block pool")
+                return True
+        return False
+
     def _drop(self, key: str, why: str | None) -> None:
         held = self.held.pop(key, None)
         if held is not None:
             self.used -= held[2].bytes
+            entry = held[2]
+            mark = entry.states.get(len(entry.tokens))
+            if isinstance(mark, StreamCheckpoint):
+                mark.discard()
         if why is not None:
             self.gone[key] = why
             while len(self.gone) > GHOSTS:

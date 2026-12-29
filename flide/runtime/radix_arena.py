@@ -14,6 +14,7 @@ Extends Flide's states.KVArena page layout (PAGE=64 rows per page on GPU, static
 from __future__ import annotations
 
 import math
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import wraps
@@ -197,6 +198,7 @@ class RadixNode:
         "mark_bytes",
         "depth_tokens",
         "compat_entry_ids",
+        "row_owner",
     )
 
     def __init__(
@@ -231,6 +233,7 @@ class RadixNode:
         parent_depth = parent.depth_tokens if parent is not None else 0
         self.depth_tokens = parent_depth + len(edge_tokens)
         self.compat_entry_ids: set[int] = set()
+        self.row_owner: RadixNode | None = None
 
     @property
     def total_bytes(self) -> int:
@@ -239,6 +242,17 @@ class RadixNode:
     @property
     def is_leaf(self) -> bool:
         return not self.children
+
+    def register_entry(self, entry, pinned):
+        eid = id(entry)
+        if isinstance(entry.kv, ArenaRows):
+            # A batch can look up several views of this node before it registers
+            # its pins. A later lookup must keep the earlier live view IDs.
+            if eid not in self.compat_entry_ids:
+                weakref.finalize(entry, self.compat_entry_ids.discard, eid)
+        elif self.compat_entry_ids:
+            self.compat_entry_ids &= pinned
+        self.compat_entry_ids.add(eid)
 
 
 @dataclass
@@ -377,6 +391,7 @@ class RadixKVArena:
         self._protected: OrderedDict[int, RadixNode] = OrderedDict()
         self._protected_bytes = 0
         self._pending_unpins: list[tuple[Any, PinHandle]] = []
+        self._pending_prunes: set[RadixNode] = set()
 
         # Bookkeeping & SessionCache-compatible telemetry.
         self.used_kv_bytes = 0
@@ -657,7 +672,10 @@ class RadixKVArena:
         while cur is not None and cur is not self.root:
             cur.pin_count = max(0, cur.pin_count - 1)
             if cur.pin_count == 0 and cur.is_leaf:
-                self._enqueue_leaf(cur)
+                if cur in self._pending_prunes:
+                    self._prune_empty_ancestors(cur)
+                else:
+                    self._enqueue_leaf(cur)
             cur = cur.parent
 
     @_with_id_lock
@@ -695,6 +713,9 @@ class RadixKVArena:
         """The engine's forward is done with the entries it pinned (as `SessionCache.unpin`): a pinned parent was
         never dropped here, so only the pins go."""
         self.pinned.clear()
+        for node in tuple(self._pending_prunes):
+            if node.pin_count == 0:
+                self._prune_empty_ancestors(node)
 
     @_with_id_lock
     def unpin_on_event(self, handle: PinHandle, event: Any = None) -> None:
@@ -768,6 +789,9 @@ class RadixKVArena:
         if isinstance(child.kv_payload, dict):
             if _slice_kv_payload(child.kv_payload, parent.depth_tokens, clone=False) is None:
                 return
+        elif isinstance(child.kv_payload, ArenaRows):
+            if not child.kv_payload.covers_from_zero(max(child.mark_states, default=0)):
+                return
         elif self.store is None:
             return
         if isinstance(parent.kv_payload, dict) or self.store is not None:
@@ -781,6 +805,8 @@ class RadixKVArena:
                 if parent.node_id in self._protected:
                     self._protected_bytes = max(0, self._protected_bytes - mb)
             self.replaced += 1
+            if self.store is not None:
+                self._refresh_row_owner(parent)
 
     @_with_id_lock
     def _evict_one_leaf(self, skip_compat_ids: set[int] | None = None, *, state_only=False) -> bool:
@@ -819,10 +845,40 @@ class RadixKVArena:
                     parent.mark_states.clear()
                     parent.mark_bytes = 0
                     self.used_mark_bytes = max(0, self.used_mark_bytes - mb)
+        self._remove_leaf(victim)
+        self.evictions += 1
+        self._prune_empty_ancestors(parent)
+        return True
+
+    def _prune_empty_ancestors(self, node):
+        """Return empty logical edges along with their last child, without counting another eviction."""
+        while node is not None and node is not self.root:
+            self._pending_prunes.discard(node)
+            if not node.is_leaf:
+                return
+            payload = node.kv_payload
+            has_payload = payload is not None and not (isinstance(payload, dict) and not payload)
+            if (self._pool_mode or node.mark_states or has_payload or node.payload_bytes
+                    or (self._id_manager is not None and node in self._id_manager._cache)):
+                self._enqueue_leaf(node)
+                return
+            if node.pin_count or node.compat_entry_ids & self.pinned:
+                self._pending_prunes.add(node)
+                return
+            self._dequeue_leaf(node)
+            self._remove_leaf(node)
+            node = node.parent
+
+    def _remove_leaf(self, victim):
+        """Unlink a dequeued leaf and release the payload and page IDs it owns."""
+        self._pending_prunes.discard(victim)
         if self._id_manager is not None:
             self._id_manager.discard(victim)
-        if parent is not None:
-            parent.children.pop(victim.edge_hashes[0], None)
+        if victim.parent is not None:
+            victim.parent.children.pop(victim.edge_hashes[0], None)
+            if victim.row_owner is not None:
+                victim.row_owner = None
+                self._refresh_row_owner(victim.parent)
         for p in reversed(victim.pages):
             if p != DUMP_PAGE:
                 self.free_pages.append(p)
@@ -838,10 +894,6 @@ class RadixKVArena:
         victim.mark_states.clear()
         victim.kv_payload = None
         victim.compat_entry_ids.clear()
-        self.evictions += 1
-        if parent is not None and parent is not self.root and parent.is_leaf and parent.pin_count == 0:
-            self._enqueue_leaf(parent)
-        return True
 
     @_with_id_lock
     def evict_state(self) -> bool:
@@ -909,6 +961,37 @@ class RadixKVArena:
 
     # ---- Patricia match, pin, and logarithmic edge-splitting insert -----------------------------
 
+    def _refresh_row_owner(self, node):
+        """Keep one complete KV source per subtree. Lookups never scan a fork's siblings."""
+        while node is not self.root:
+            kv = node.kv_payload
+            if isinstance(kv, ArenaRows) and kv.covers_from_zero(max(node.mark_states, default=0)):
+                owner = node
+            else:
+                owner = next((c.row_owner for c in node.children.values() if c.row_owner is not None), None)
+            if node.row_owner is owner:
+                return
+            node.row_owner = owner
+            node = node.parent
+
+    def _grouped_prefix(self, hit):
+        """Borrow aligned rows from a longer grouped KV save along the verified path.
+
+        An edge split can leave the shared prefix with no payload of its own. Pin the
+        descendant that actually owns the rows, even when the match stops mid-edge.
+        """
+        node, matched, pages, mark_pos, _, _ = hit
+        stop = matched
+        while node is not None and node is not self.root and stop > mark_pos and stop >= self.min_tokens:
+            owner = node.row_owner
+            if owner is not None and max(owner.mark_states, default=0) > stop:
+                return hit[0], matched, pages, stop, {}, owner
+            # A branch with only truncated sliding windows may still have a
+            # shorter shared ancestor backed by another branch's full history.
+            node = node.parent
+            stop = node.depth_tokens
+        return hit
+
     def _traverse(self, tokens, media_keys=None, precomputed_hashes=None):
         if not self.final_only or media_keys or self._pool_mode:
             return self._walk(tokens, media_keys, precomputed_hashes)
@@ -917,6 +1000,8 @@ class RadixKVArena:
             return None, 0, [], 0, None, None
         hashes = precomputed_hashes if precomputed_hashes is not None else hash_blocks(arr, self.page_size)
         best = self._walk(arr, None, hashes, include_end=True)
+        if self.store is not None and best[1] > best[3]:
+            best = self._grouped_prefix(best)
         if best[3] == len(arr):
             return best
         # An extension replaces the padding of a terminal page. Filter by the
@@ -1058,7 +1143,7 @@ class RadixKVArena:
         _, matched_tok, _, mark_pos, _, _ = self._traverse(
             tokens, media_keys=media_keys, precomputed_hashes=precomputed_hashes
         )
-        if require_mark:
+        if require_mark or (self.final_only and self.store is not None):
             return mark_pos
         return mark_pos if mark_pos > 0 else matched_tok
 
@@ -1075,6 +1160,8 @@ class RadixKVArena:
         deepest, matched_tok, pages, mark_pos, mark_state, mark_node = self._traverse(
             tokens, media_keys=media_keys, precomputed_hashes=precomputed_hashes
         )
+        if self.final_only and self.store is not None:
+            require_mark = True  # a verified path alone cannot restore a truncated window
         effective_tok = mark_pos if (require_mark and mark_pos > 0) else (0 if require_mark else matched_tok)
         self.queried_tokens += len(tokens)
         if effective_tok == 0 or deepest is None:
@@ -1121,6 +1208,8 @@ class RadixKVArena:
         reserved_pages: Sequence[int] | None = None,
     ) -> RadixNode | None:
         """Insert a full-block-aligned prefix into the Patricia trie, splitting any mid-edge divergence cleanly."""
+        if isinstance(kv_payload, ArenaRows) and kv_payload.borrowed:
+            raise ValueError("cannot publish a borrowed KV prefix")
         arr = np.asarray(tokens, dtype=np.int32)
         n_blocks = len(arr) // self.page_size
         existing_path_pages: set[int] = set()
@@ -1234,11 +1323,16 @@ class RadixKVArena:
                         owns_kv = isinstance(mval, PrefixCheckpoint)
                         if not owns_kv and not self._pool_mode and cur.kv_payload is None:
                             if self._find_backing_kv(cur, mpos) is None:
-                                sliced_kv = _slice_kv_payload(kv_payload, hi_tok, clone=True)
+                                # A newly split grouped endpoint owns the incoming rows
+                                # directly. Attach its mark and payload in the same step.
+                                if isinstance(kv_payload, ArenaRows) and cur is node and b_idx == n_blocks:
+                                    sliced_kv = kv_payload
+                                else:
+                                    sliced_kv = _slice_kv_payload(kv_payload, hi_tok, clone=True)
                                 if sliced_kv is None:
                                     continue
                                 sliced_pb = _bytes(sliced_kv)
-                                if self.memory_profile is not None:
+                                if self.memory_profile is not None and sliced_kv is not kv_payload:
                                     self.memory_profile.copies["radix_kv_clone"] += sliced_pb
                         mb = _bytes(mval)
                         need_extra = mb + sliced_pb - (mval.pool.duplicate_bytes(mval) if owns_kv else 0)
@@ -1288,6 +1382,8 @@ class RadixKVArena:
                     _free_kv_payload(kv_payload)
             _release_unused()
             self._touch_node(node)
+            if self.store is not None:
+                self._refresh_row_owner(node)
             return node
 
         # Guard against an existing child colliding on hashes[b_idx].
@@ -1360,7 +1456,10 @@ class RadixKVArena:
             if node is not self.root and node.is_leaf:
                 self._dequeue_leaf(node)
             self._next_id += 1
+            self._pending_prunes.discard(node)
             node.children[leaf.edge_hashes[0]] = leaf
+            if self.store is not None:
+                self._refresh_row_owner(leaf)
             self.used_kv_bytes += kv_b
             self.used_payload_bytes += payload_b
             self.used_mark_bytes += rem_mark_bytes
@@ -1418,6 +1517,7 @@ class RadixKVArena:
         )
         self._next_id += 1
         mid.pin_count = child.pin_count
+        mid.row_owner = child.row_owner
 
         child.parent = mid
         child.edge_tokens = child.edge_tokens[split_tok:].copy()
@@ -1555,6 +1655,8 @@ class RadixKVArena:
         self._release_pin_now(handle)
         pos = handle.mark_pos
         kv = self._find_backing_kv(mnode, pos)
+        if isinstance(kv, ArenaRows) and pos not in mnode.mark_states:
+            kv = kv.prefix(pos)
         if kv is None:
             if not self._pool_mode:
                 return None, 0, handle.verified_tokens
@@ -1562,10 +1664,7 @@ class RadixKVArena:
         entry = Entry(list(tokens[:pos]), {pos: handle.mark_state}, kv)
         # Stable logical key so multiple requests hitting the same cached trunk share one resume group & K_pool!
         entry._radix_key = (mnode.node_id, pos)
-        # Prune stale Entry IDs before recording active one so compat_entry_ids never leaks or aliases.
-        if mnode.compat_entry_ids:
-            mnode.compat_entry_ids &= self.pinned
-        mnode.compat_entry_ids.add(id(entry))
+        mnode.register_entry(entry, self.pinned)
         return entry, pos, handle.verified_tokens
 
     @_with_id_lock
@@ -1607,9 +1706,7 @@ class RadixKVArena:
                 if pos not in res.mark_states:
                     return None
                 entry = Entry(entry.tokens, {pos: res.mark_states[pos]}, kv)
-        if res.compat_entry_ids:
-            res.compat_entry_ids &= self.pinned
-        res.compat_entry_ids.add(id(entry))
+        res.register_entry(entry, self.pinned)
         return entry
 
     @_with_id_lock
@@ -1622,6 +1719,7 @@ class RadixKVArena:
                 self._id_manager.discard(n)
             _discard_marks(n.mark_states)
             _free_kv_payload(n.kv_payload)
+            n.row_owner = None
             stack.extend(n.children.values())
         self._partial_ends.clear()
         self.root.children.clear()
@@ -1629,6 +1727,7 @@ class RadixKVArena:
         self._protected.clear()
         self._protected_bytes = 0
         self._pending_unpins.clear()
+        self._pending_prunes.clear()
         self.pinned.clear()
         self.used_kv_bytes = 0
         self.used_payload_bytes = 0

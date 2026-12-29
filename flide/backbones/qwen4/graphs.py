@@ -76,16 +76,13 @@ class Qwen4Graphs(RequestGraphs):
         """A request with a sequence past causal_len: some query sees more keys than QSA keeps."""
         return len(r[0]) + max((len(s) for s in r[1]), default=0) > self.bb.causal_len
 
-    def run_flat(self, reqs, media=None):
-        if not any(self._long(r) for r in reqs):
-            return super().run_flat(reqs, media)
-        T = self.flat_shape(reqs)
-        if T is None or any(media or ()) or not self.capture(("flats", T)):
+    def _flat_key(self, reqs, media=None):
+        if any(media or ()):
             return None
-        self._stage_flat(reqs, T, media)
-        self.graphs[("flats", T)].replay()
-        n = sum(max(1, len(r[1])) if len(r) < 5 else len(r[4]) if len(r[1]) == 1 else sum(map(len, r[4])) for r in reqs)
-        return self.out_flat[:n].clone()
+        key = super()._flat_key(reqs)
+        if key is not None and any(self._long(r) for r in reqs):
+            return ("flats", key[1])
+        return key
 
     def _body(self, shape):
         if shape[0] == "flats":

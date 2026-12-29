@@ -4,6 +4,26 @@ import time
 from typing import Any, ClassVar
 
 
+class FlatGraphs:
+    """Read-only lookup of the graph a backend would use for a complete round."""
+
+    media = False
+    flat_caches = ("graphs",)
+
+    def flat_graph_key(self, items, **options) -> tuple[str, Any] | None:
+        """Cache attribute and key for run_flat(items), or None for unsupported inputs."""
+        raise NotImplementedError
+
+    def can_replay_flat(self, items, **options) -> bool:
+        """Check availability without staging data or capturing a new graph."""
+        key = self.flat_graph_key(items, **options)
+        return key is not None and key[1] in getattr(self, key[0])
+
+    def captured_flat_keys(self):
+        """Only identifiers cross the control pipe during TP admission."""
+        return {(name, key) for name in self.flat_caches for key in getattr(self, name)}
+
+
 class Backbone:
     model_types: ClassVar[tuple[str, ...]] = ()
     # runs plans with block attention (formats.base.Plan.attention "blocks")

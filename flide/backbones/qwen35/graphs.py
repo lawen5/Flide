@@ -54,7 +54,7 @@ from ...kernels.fp8 import mm
 from ...states import PAGE
 from ..parallel import capture_mode, capturing
 from ... import settings
-from ..base import capture_progress, norm_eps
+from ..base import FlatGraphs, capture_progress, norm_eps
 from ...states import Views
 from .ops import add_rms, final_norm, last_qkv, qk_norm_rope, rms, rows_ranges
 from .ops import gate as gate_out
@@ -224,7 +224,7 @@ def _flat_layout(T: int, sess: bool = False) -> dict:
     return out
 
 
-class RequestGraphs:
+class RequestGraphs(FlatGraphs):
     memory_profile = None
     block_attention = True   # in flat graphs
     prefix_attention = True   # in flat graphs
@@ -1162,6 +1162,29 @@ class RequestGraphs:
         if values:
             self.bb.place_media(self.emb_flat, torch.tensor(rows, dtype=torch.long).to(self.emb_flat.device), values)
 
+    def _flat_key(self, reqs, media=None):
+        """Choose the same captured graph for admission and replay."""
+        if any(len(r) > 2 and r[2] is not None and not self.media for r in reqs):
+            return None
+        if settings.batch_invariant and any(len(r) > 4 and len(r[1]) == 1 for r in reqs):
+            return None  # fixed branch slots read only the last token of a single branch
+        T = self.flat_shape(reqs)
+        whole = any(self.whole(r) for r in reqs)
+        if (T is None and len(reqs) == 1 and media and media[0] is not None and len(reqs[0]) > 4
+                and len(reqs[0][1]) == 1 and not settings.batch_invariant):
+            # one sequence with media inside it, read at more positions than the flat graph has read slots (a stream
+            # read at every chunk): the whole-stream graph, its rows at the reads
+            n = len(reqs[0][0]) + len(reqs[0][1][0])
+            whole = True
+            T = self.flat_rung(1, n, 0, -(-n // CHUNK), 0)
+        if T is None or (whole and len(reqs) != 1):
+            return None
+        return ("flatw" if whole else "flat", T)
+
+    def flat_graph_key(self, items, media=None):
+        key = self._flat_key(items, media)
+        return ("graphs", key) if key is not None else None
+
     @torch.inference_mode()
     def run_flat(self, reqs, media=None):
         """Final-norm hidden states at the reads of a round of (prefix, branches[, media]) requests, one replay: per
@@ -1169,28 +1192,19 @@ class RequestGraphs:
         for a one-branch request, else per branch in that branch). `media`: per request its media inside branches
         (formats.base.Plan.branch_media) or None. A one-branch request with media read at more positions than the flat
         graph holds runs in the whole-stream graph. None when it does not fit."""
-        T = self.flat_shape(reqs)
-        whole = [self.whole(r) for r in reqs]
-        spots = None
-        if (T is None and len(reqs) == 1 and media and media[0] is not None and len(reqs[0]) > 4
-                and len(reqs[0][1]) == 1 and not settings.batch_invariant):
-            # one sequence with media inside it, read at more positions than the flat graph has read slots (a stream
-            # read at every chunk): the whole-stream graph, its rows at the reads
-            n = len(reqs[0][0]) + len(reqs[0][1][0])
-            spots, whole = reqs[0][4], [True]
-            T = self.flat_rung(1, n, 0, -(-n // CHUNK), 0)
-        if any(whole):   # a round read at every position: one request (the engine runs each in a round of its own)
-            if T is None or len(reqs) > 1 or not self.capture(("flatw", T)):
-                return None
+        key = self._flat_key(reqs, media)
+        if key is None or not self.capture(key):
+            return None
+        kind, T = key
+        if kind == "flatw":
             self._stage_flat([r[:4] for r in reqs], T, media)
-            self.graphs[("flatw", T)].replay()
-            if spots is not None:
+            self.graphs[key].replay()
+            if not self.whole(reqs[0]):
+                spots = reqs[0][4]
                 return self.out_whole.index_select(0, torch.tensor(spots, dtype=torch.long).to(self.device))
             return self.out_whole[: sum(len(r[0]) + len(r[1][0]) for r in reqs)].clone()
-        if T is None or not self.capture(("flat", T)):
-            return None
         self._stage_flat(reqs, T, media)
-        self.graphs[("flat", T)].replay()
+        self.graphs[key].replay()
         n = sum(max(1, len(r[1])) if len(r) < 5 else len(r[4]) if len(r[1]) == 1 else sum(map(len, r[4])) for r in reqs)
         return self.out_flat[:n].clone()
 
@@ -1532,7 +1546,7 @@ class RequestGraphs:
     @staticmethod
     def _live_req(part):
         tokens, start, entry, mark, _, _ = part
-        return (list(tokens), [], entry, start, mark, True)   # one save point: the levels of the packed path
+        return (tokens, [], entry, start, mark, True)   # one save point: the levels of the packed path
 
     def live_shape(self, parts) -> int | None:
         """Length of the session flat graph a round of live streams' parts fits (formats.base.Plan.stream), or None:
@@ -1550,6 +1564,10 @@ class RequestGraphs:
             if not all(inside(q, 1) for q in reads) or media is not None and not all(inside(a, n) for a, n in media[0]):
                 return None
         return T
+
+    def can_replay_live(self, parts):
+        length = self.live_shape(parts)
+        return length is not None and ("sflat", length) in self.graphs
 
     @torch.inference_mode()
     def run_live(self, parts):

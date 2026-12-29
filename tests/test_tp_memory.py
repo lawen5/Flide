@@ -174,3 +174,35 @@ def test_replay_local_shard_with_real_hybrid_kernels(monkeypatch, precision):
     seen.clear()
     _, stats = eng.run_plans([plan])
     assert seen == [(True, False)] and stats["tokens"] == 3
+
+    # Exercise the stream protocol on separate physical allocations without
+    # requiring a second device or a distributed process group.
+    from flide.formats.base import Stream
+    eng.flush_caches()
+    eng._tp_pool = True
+    seen.clear()
+    parts = [Plan(list(range(64)), [list(range(n, n + 32))], (Read(None),),
+                  stream=Stream("paired", end=n == 128)) for n in (64, 96, 128)]
+    out, _ = eng.run_plans(parts)
+    assert [r[1] for r in out] == [64, 96, 128]
+    assert seen == [(False, True), (True, True), (True, False)]
+    assert not eng.streams.stats()["streams"]
+    torch.cuda.synchronize()
+    eng.memory_manager.collect()
+    assert eng.runtime_pool.stats()["free_blocks"] == eng.runtime_pool.blocks
+    # More output rows than input rows should leave the FFN within its original bound.
+    repeated = Plan([7] * 63, [[11]], (Read(None, positions=(-1,) * 300),))
+    result, _ = eng.run_plans([repeated])
+    rows = torch.tensor(result[0][0][0])
+    assert rows.size(0) == 300
+    torch.testing.assert_close(rows, rows[:1].expand_as(rows), atol=0, rtol=0)
+    assert not eng.backbone.layer_workspace.overflows
+    if precision == "fp32":
+        # A single-device dense snapshot provides an independent continuation reference.
+        eng._tp_pool = False
+        monkeypatch.setattr(bb, "forward", original)
+        monkeypatch.setattr(bb, "request_graphs", lambda: None)
+        dense = [Plan(p.prefix, p.suffixes, p.reads, stream=Stream("dense", end=p.stream.end)) for p in parts]
+        reference, _ = eng.run_plans(dense)
+        for actual, expected in zip(out, reference):
+            torch.testing.assert_close(torch.tensor(actual[0]), torch.tensor(expected[0]), rtol=0, atol=0)

@@ -58,6 +58,13 @@ class PrefixCheckpoint(ManagedPrefix):
         self.pool.manager.discard(self)
 
 
+class StreamCheckpoint(PrefixCheckpoint):
+    """A private live stream has no entry or shared-byte credit in the prefix tree."""
+
+    def update_cache_refs(self, *, removing):
+        pass
+
+
 def commit_marks(states):
     """Publish an insertion as a unit, before exposing any of its marks in the prefix index."""
     marks = [m for m in states if isinstance(m, PrefixCheckpoint)]

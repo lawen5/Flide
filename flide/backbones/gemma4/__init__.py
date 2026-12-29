@@ -543,6 +543,7 @@ class Gemma4(Backbone):
         if dec is not None:
             top = self.num_layers if FINAL in b.reads else max(ints, default=0)
             rows = (b.reads[FINAL] if not ints and FINAL in b.reads and masks["full_attention"].ctx is None
+                    and b.reads[FINAL].numel() <= emb.shape[0]
                     else None)
             h, res = dec(emb, llm, b.positions, masks, top=top, reads={k: b.reads[k] for k in ints}, rows=rows,
                          workspace=getattr(self, "layer_workspace", None))

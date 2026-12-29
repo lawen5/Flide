@@ -12,7 +12,7 @@ import torch
 from ... import settings
 from ...formats.base import FINAL
 from ..parallel import capture_mode, capturing
-from ..base import capture_progress
+from ..base import FlatGraphs, capture_progress
 
 log = logging.getLogger("flide.graphs")
 
@@ -21,7 +21,7 @@ MAX_READS = 256
 FULL = "full"   # graphs that read every row of the stream (a head over all positions), captured when first needed
 
 
-class Qwen2Graphs:
+class Qwen2Graphs(FlatGraphs):
     media = False
     block_attention = True
     prefix_attention = True
@@ -156,10 +156,14 @@ class Qwen2Graphs:
         ranges = self.inputs[4 * size:8 * size].view(4, size)
         return self.backbone.decode(hidden, pos, (job, branch, pos), ranges, groups, {FINAL: reads})[FINAL]
 
+    @staticmethod
+    def _flat_key(size, full=False):
+        return (size, settings.batch_invariant, FULL) if full else (size, settings.batch_invariant)
+
     def _capture(self, size, full=False):
         # requests and branches bound the runs of rows sharing a range: every branch is read once or more
         groups = self._request_limit(size) + (MAX_READS if full else self._read_limit(size)) + 1
-        key = (size, settings.batch_invariant, FULL) if full else (size, settings.batch_invariant)
+        key = self._flat_key(size, full)
         return self._record(key, lambda: self._stage([([0] * (size - 2), [[0]], None)], size, full),
                             lambda: self._body(size, groups, full))
 
@@ -189,8 +193,7 @@ class Qwen2Graphs:
         report = log_fn or log.info
         with self.lock, torch.cuda.device(self.device):
             sizes = [s for s in reversed(LADDER) if (max_tokens is None or s <= max_tokens)
-                     and (s, settings.batch_invariant) not in self.graphs
-                     and (s, settings.batch_invariant) not in self.failed]
+                     and self._flat_key(s) not in self.graphs and self._flat_key(s) not in self.failed]
             if not sizes:
                 return
             torch.cuda.current_stream().wait_event(self.done)
@@ -221,10 +224,15 @@ class Qwen2Graphs:
 
     def flat_shape(self, items):
         """(size, full) of the flat graph that runs `items` together, or None when none takes them."""
-        if not items or any(not item[0] or not item[1] or not all(item[1]) or item[2] is not None for item in items):
+        if not items or any(not item[0] or not item[1] or not all(item[1])
+                            or len(item) > 2 and item[2] is not None for item in items):
             return None
         tokens, reads = map(sum, zip(*(self.flat_cost(item) for item in items)))
         return self._rung(len(items), tokens, reads, branches=sum(len(item[1]) for item in items))
+
+    def flat_graph_key(self, items):
+        rung = self.flat_shape(items)
+        return ("graphs", self._flat_key(*rung)) if rung is not None else None
 
     @torch.inference_mode()
     def run_flat(self, items):

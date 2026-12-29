@@ -80,7 +80,8 @@ def _level_limit(layout, limit, budget):
 
 
 def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens,
-                  chunk, model_limit, requested, minimum=None, accumulator_bytes=0, workspace_peak=0, indexed=False):
+                  chunk, model_limit, requested, minimum=None, accumulator_bytes=0, workspace_peak=0, indexed=False,
+                  stream_bytes=0):
     """Plan separate scratch and history allocations within one upper bound. A non-None minimum enables persistent checkpoints.
 
     A prefix bound describes a cold text prefix with a short suffix. The
@@ -107,6 +108,9 @@ def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens
         required = max(required, history(max(chunk + 1, (requested or 0) - 1)))
     target = requested or model_limit
     desired = count
+    # TP streams need rank-local state even when cross-request reuse is off.
+    # Use only space left after provisioning the normal forward.
+    stream_blocks = max(0, stream_bytes // block)
     if minimum is None:
         desired = (history(target) if target else count) if chunk else 0
     single = chunk + 2 if chunk else max(2, requested or 0)
@@ -117,9 +121,9 @@ def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens
     batch_bytes = max(floor_bytes, layer_bytes(layout, tokens, 1), workspace_peak)
 
     def indices(scratch, live=0):
-        if not indexed or (minimum is None and not chunk):
+        if not indexed or (minimum is None and not chunk and not stream_blocks):
             return 0
-        pages = max(0, min(count - scratch, desired) - layers)
+        pages = max(0, min(count - scratch, max(desired, stream_blocks)) - layers)
         length = min(pages * rows, model_limit - 1) if model_limit else pages * rows
         # A chunk appends every live row to the table. A partial hit can
         # also carry a live span (two extra int32 words) without a write.
@@ -127,7 +131,7 @@ def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens
             mandatory = chunk_map_bytes(length, rows, chunk)
         else:
             mandatory = (4 * (3 + math.ceil(length / rows)) + 7) & ~7
-        if not live or minimum is None:
+        if not live or (minimum is None and not stream_blocks):
             return mandatory
         # Allow one int32 ID per physical KV page. A large fanout can
         # repeat IDs and is split according to its actual PackedMaps.
@@ -161,7 +165,9 @@ def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens
         # Constrained budgets run smaller microbatches, never borrow cache
         # pages for an indivisible branch or silently reduce a fixed chunk.
         scratch = min(count - required, max(floor, min(batch, count // 2)))
-    data = min(count - scratch, desired)
+    data = min(count - scratch, max(desired, stream_blocks))
+    if not required and data <= layers:
+        data = 0
     if indexed and minimum is not None and scratch < batch:
         # A tight manual pool may not fit the requested microbatch. Scale
         # optional writes with the runnable size rather than leaving only

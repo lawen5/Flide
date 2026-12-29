@@ -12,7 +12,7 @@ import torch
 from .allocator import ResourceState
 from .admission import ExecutionPlan, RoundReservation, wait_for_capacity
 from .budget import Demand, MemoryBudget, PoolSpec, WorkspaceCapacityError
-from .checkpoint import PrefixCheckpoint
+from .checkpoint import PrefixCheckpoint, StreamCheckpoint
 from .capacity import plan_capacity, plan_grouped
 from .spec import MemorySpec
 
@@ -31,7 +31,7 @@ class BlockPool:
 
     @staticmethod
     def capacity_plan(spec: MemorySpec, available, minimum, *, tokens, chunk, model_limit, requested,
-                      workspace_peak=0):
+                      workspace_peak=0, stream_bytes=0):
         if spec.paged or not spec.attention:
             if chunk:
                 raise ValueError("this layout has no chunk history")
@@ -42,7 +42,7 @@ class BlockPool:
                              rows=rows, layers=len(spec.recurrent), state_slots=spec.max_levels, tokens=tokens,
                              chunk=chunk, model_limit=model_limit, requested=requested,
                              minimum=minimum, accumulator_bytes=spec.accumulator_bytes, workspace_peak=workspace_peak,
-                             indexed=spec.packed_inputs)
+                             indexed=spec.packed_inputs, stream_bytes=stream_bytes)
 
     def __init__(self, spec: MemorySpec, manager, cache):
         self.manager, self.cache, self.mark_dtype = manager, cache, spec.mark_dtype
@@ -50,6 +50,7 @@ class BlockPool:
         self.device = torch.device(manager.device)
         self.saved = self.saved_tokens = self.resumed = self.skipped = 0
         self.store = None
+        self.streams = None
         if spec.paged or not spec.attention:
             from .kv_arena import KVArena, PAGE
 
@@ -152,8 +153,9 @@ class BlockPool:
                     reservation.reads[mark] = reader
                 for item in reservation.requests:
                     layout = item.request.chunk
-                    if layout:
-                        item.writer = reservation.retain(self._reserve(layout.private_blocks))
+                    count = layout.private_blocks if layout else item.request.stream_blocks
+                    if count:
+                        item.writer = reservation.retain(self._reserve_history(count))
                         if item.writer is None:
                             return None
                 ready = True
@@ -168,6 +170,16 @@ class BlockPool:
             return None
         return self._reserve(count)
 
+    def _reserve_history(self, count):
+        """Only mandatory histories may displace idle streams, after prefix eviction."""
+        writer = self._reserve(count)
+        if writer is None and self.streams is not None:
+            with self.manager._lock:
+                if count <= self.blocks - self.manager.busy_count():
+                    while writer is None and self.streams.evict_idle():
+                        writer = self._reserve(count)
+        return writer
+
     def _reserve(self, count):
         demand = Demand(state_slots=count)
         writer = self.manager.reserve(demand)
@@ -181,6 +193,7 @@ class BlockPool:
             seen = {}
             for mark in self.manager._cache:
                 if (isinstance(mark, PrefixCheckpoint) and mark.pool is self
+                        and not isinstance(mark, StreamCheckpoint)
                         and blocks.state(mark._slot) == ResourceState.CACHED_IDLE):
                     for block in mark.blocks:
                         resource = blocks.resources[block]
@@ -217,7 +230,7 @@ class BlockPool:
         return reads
 
     @contextmanager
-    def prepare(self, requests, reads, stack, *, resumes=(), tree=None, required=False, reserved=None):
+    def prepare(self, requests, reads, stack, *, resumes=(), tree=None, required=False, reserved=None, stream=False):
         """Keep writers alive through insertion. Close their write guards before publishing."""
         marks = {}
         # In a tree, reserve ancestors first so descendants can share their full blocks.
@@ -256,14 +269,16 @@ class BlockPool:
                     if source.pool is not self or source.position > pos:
                         raise ValueError("invalid KV prefix")
                     count = source.position // self.rows
-                writer = reserved if reserved is not None else self.acquire(pos, count)
+                needed = self.required(pos) - count
+                writer = reserved
+                if writer is None:
+                    writer = self._reserve_history(needed) if required else self.acquire(pos, count)
                 if required and writer is None:
-                    needed = self.required(pos) - count
                     while writer is None and needed <= self.blocks:
                         # A collector can finish between a failed reservation
                         # and this check. Always retry once before rejecting.
                         retry = wait_for_capacity(self.manager, retiring_only=True)
-                        writer = self.acquire(pos, count)
+                        writer = self._reserve_history(needed)
                         if not retry:
                             break
                     if writer is None:
@@ -280,7 +295,8 @@ class BlockPool:
                 blocks = guards.enter_context(writer.write()).state_slots
                 if len(blocks) != self.required(pos) - count:
                     raise RuntimeError("reserved history does not match the planned prefix")
-                mark = PrefixCheckpoint(self, pos, writer, blocks)
+                checkpoint = StreamCheckpoint if stream else PrefixCheckpoint
+                mark = checkpoint(self, pos, writer, blocks)
                 if count:
                     offset = len(self.layers)
                     prefix = source.blocks[offset:offset + count]

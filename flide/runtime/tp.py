@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import inspect
 import logging
+import queue
 import socket
 import threading
+import time
 import traceback
+from datetime import timedelta
 from importlib import metadata
 
 import torch
@@ -33,10 +36,13 @@ from .radix_arena import StepPlan
 
 log = logging.getLogger("flide.tp")
 GROUP = "flide.tp"   # entry points: a device type's tensor-parallel launcher, from its backbone plugin
+# Match the NCCL process-group timeout. A missing control reply also needs
+# a deadline when no GPU collective was reached at all.
+_TP_TIMEOUT = 600
 
 MIRRORED_GRAPH_CALLS = {"run", "run_flat", "run_sflat", "run_media", "run_session", "capture", "capture_all",
-                        "capture_flat", "capture_sessions", "capture_sflat", "capture_tree", "reset", "restore",
-                        "extend"}
+                        "capture_flat", "capture_whole", "capture_sessions", "capture_sflat", "capture_tree",
+                        "reset", "restore", "extend"}
 
 
 class _Mirror:
@@ -47,18 +53,40 @@ class _Mirror:
         object.__setattr__(self, "_target", target)
         object.__setattr__(self, "_calls", calls)
         object.__setattr__(self, "_link", link)
+        object.__setattr__(self, "_agreed_graphs", set())
 
     def __getattr__(self, name):
+        if self._target == "graphs" and name in ("live_shape", "run_live", "can_replay_live"):
+            # Live graph snapshots contain rank-local tensors. Stream through
+            # ShardBatch's physical IDs until these graphs accept block tables.
+            raise AttributeError(name)
         attr = getattr(self._local, name)
+        if self._target == "graphs" and name == "can_replay_flat":
+            return self._can_replay_flat
         if name not in self._calls or not callable(attr):
             return attr
         link, target = self._link, self._target
 
         def call(*args, **kwargs):
             with link.lock:
+                if name.startswith("capture") or name == "reset":
+                    self._agreed_graphs.clear()
                 link.send(target, name, args, kwargs)
                 return attr(*args, **kwargs)
         return call
+
+    def _can_replay_flat(self, items, **options):
+        # An over-budget admission relying on a captured graph is safe only
+        # if every rank has it. Fetch keys once, without sending prompts.
+        with self._link.lock:
+            key = self._local.flat_graph_key(items, **options)
+            if key is None or key[1] not in getattr(self._local, key[0]):
+                return False
+            if key not in self._agreed_graphs:
+                _, keys = self._link.exchange("graph_keys")
+                if keys:
+                    self._agreed_graphs.update(set.intersection(*keys))
+            return key in self._agreed_graphs
 
     def __setattr__(self, name, value):
         setattr(self._local, name, value)
@@ -70,17 +98,7 @@ class TPBackbone(_Mirror):
         object.__setattr__(self, "_graphs", None)
 
     def _memory(self, command, *args, local=None):
-        """Drain every acknowledgement, even when a rank failed to allocate."""
-        with self._link.lock:
-            self._link.send("memory", command, args, {})
-            try:
-                result = local() if local else None
-            finally:
-                replies = [conn.recv() for conn in self._link.conns]
-            for rank, (status, detail) in enumerate(replies, 1):
-                if status != "ok":
-                    raise RuntimeError(f"rank {rank} failed during pool {command}: {detail}")
-            return result, [value for _, value in replies]
+        return self._link.exchange(command, args, local)
 
     def check_layout(self, spec):
         _, layouts = self._memory("layout", spec.mark_dtype)
@@ -89,8 +107,18 @@ class TPBackbone(_Mirror):
 
     def profile_shards(self, spec, tokens, limit, *, index_bytes=0):
         from .memory.capacity import profile_batch
-        return self._memory("profile", spec, tokens, limit, index_bytes,
-                            local=lambda: profile_batch(self._local, spec, tokens, limit, index_bytes=index_bytes))
+        bb = self._local
+        device = torch.device(bb.device)
+        stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+
+        def profile():
+            # CUDA device and stream selection are thread-local.
+            if stream is None:
+                return profile_batch(bb, spec, tokens, limit, index_bytes=index_bytes)
+            with torch.cuda.device(device), torch.cuda.stream(stream):
+                return profile_batch(bb, spec, tokens, limit, index_bytes=index_bytes)
+
+        return self._memory("profile", spec, tokens, limit, index_bytes, local=profile)
 
     def install_shards(self, spec, budget, install):
         previous = getattr(self._local, "layer_workspace", None)
@@ -99,7 +127,8 @@ class TPBackbone(_Mirror):
             install(budget)
         except BaseException:
             self._local.layer_workspace = previous
-            self._memory("drop")
+            if not self._link.closed:
+                self._memory("drop")
             raise
 
     def forward(self, b, pad_to=None):
@@ -141,23 +170,120 @@ class TPBackbone(_Mirror):
 
 
 class _Link:
-    def __init__(self, conns, procs):
+    def __init__(self, conns, procs, *, timeout=_TP_TIMEOUT):
         self.conns = conns
         self.procs = procs
         self.lock = threading.RLock()
+        self.timeout = timeout
+        self.closed = False
+        self.group = None
 
     def send(self, target, name, args, kwargs) -> None:
+        if self.closed:
+            raise RuntimeError("tensor parallel workers have shut down")
         for c in self.conns:
             c.send((target, name, args, kwargs))
 
+    def exchange(self, command, args=(), local=None):
+        """Supervise startup operations with one deadline for all ranks.
+
+        Rank zero can itself be blocked in a collective after a peer OOM.
+        Keep the supervisor outside both CUDA and the blocking pipe calls.
+        Normal inference still uses ordered, one-way submissions.
+        """
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("tensor parallel workers have shut down")
+            replies = queue.Queue()
+            deadline = time.monotonic() + self.timeout
+            results = [None] * (len(self.conns) + 1)
+            pending = set(range(0 if local else 1, len(results)))
+
+            def run(rank):
+                try:
+                    if not rank:
+                        value = local()
+                    else:
+                        conn = self.conns[rank - 1]
+                        if command == "startup":
+                            value = conn.recv()
+                            if value != "ready":
+                                raise RuntimeError(value[1] if isinstance(value, tuple) else value)
+                        else:
+                            conn.send(("memory", command, args, {}))
+                            status, value = conn.recv()
+                            if status != "ok":
+                                raise RuntimeError(value)
+                    replies.put((rank, value, None))
+                except BaseException as exc:
+                    replies.put((rank, None, exc))
+
+            try:
+                for rank in pending:
+                    threading.Thread(target=run, args=(rank,), daemon=True,
+                                     name=f"flide-tp-{command}-{rank}").start()
+                while pending:
+                    try:
+                        rank, value, error = replies.get(timeout=max(0, deadline - time.monotonic()))
+                    except queue.Empty:
+                        raise TimeoutError(f"tensor parallel {command} timed out waiting for ranks "
+                                           f"{sorted(pending)} after {self.timeout}s") from None
+                    if error is not None:
+                        if rank == 0:
+                            raise error
+                        raise RuntimeError(f"rank {rank} failed during pool {command}: {error}") from error
+                    results[rank] = value
+                    pending.remove(rank)
+            except BaseException:
+                self.abort()
+                raise
+            return results[0], results[1:]
+
+    def abort(self):
+        """A failed collective invalidates the whole group and its pending replies."""
+        if self.closed:
+            return
+        self.closed = True
+        if self.group is not None:
+            # Never wait indefinitely on a CUDA driver while handling a timeout.
+            thread = threading.Thread(target=self._abort_group, name="flide-tp-abort", daemon=True)
+            thread.start()
+        for proc in self.procs:
+            if proc.is_alive():
+                proc.terminate()
+        self._reap(2)
+        if self.group is not None:
+            thread.join(timeout=1)
+
+    def _abort_group(self):
+        try:
+            self.group.abort()
+            if dist.is_initialized() and dist.group.WORLD is self.group:
+                dist.destroy_process_group(self.group)
+        except Exception:
+            log.exception("failed to tear down tensor parallel process group")
+
+    def _reap(self, timeout):
+        deadline = time.monotonic() + timeout
+        for proc in self.procs:
+            proc.join(timeout=max(0, deadline - time.monotonic()))
+        for proc in self.procs:
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=1)
+        for conn in self.conns:
+            conn.close()
+
     def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
         for c in self.conns:
             try:
                 c.send(None)
             except (OSError, BrokenPipeError):
                 pass
-        for p in self.procs:
-            p.join(timeout=30)
+        self._reap(30)
 
 
 def _free_port() -> int:
@@ -169,7 +295,7 @@ def _free_port() -> int:
 def _init(rank: int, size: int, port: int, device: torch.device) -> None:
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=size,
-                            device_id=device)
+                            device_id=device, timeout=timedelta(seconds=_TP_TIMEOUT))
 
 
 def _worker(rank, size, port, model_type, model_dir, device, dtype, options, batch_invariant, conn,
@@ -270,22 +396,27 @@ def launch(
         raise ValueError(f"tensor parallel over {size} GPUs from cuda:{first}: only {torch.cuda.device_count()} visible")
     port = _free_port()
     ctx = mp.get_context("spawn")
-    conns, procs = [], []
-    for r in range(1, size):
-        a, b = ctx.Pipe()
-        p = ctx.Process(target=_worker, args=(r, size, port, model_type, model_dir, f"cuda:{first + r}", dtype, options,
-                                             settings.batch_invariant, b, bool(experimental_prefix_tree),
-                                             session_mark_dtype, settings.attention_backend), daemon=True)
-        p.start()
-        conns.append(a)
-        procs.append(p)
-    _init(0, size, port, dev0)
-    local = backbones.get(model_type).load(model_dir, device=device, dtype=dtype, tp=(0, size), **options)
-    for r, c in enumerate(conns, 1):
-        msg = c.recv()
-        if msg != "ready":
-            raise RuntimeError(f"tensor parallel rank {r} did not start:\n{msg[1] if isinstance(msg, tuple) else msg}")
+    link = _Link([], [])
+    try:
+        for r in range(1, size):
+            a, b = ctx.Pipe()
+            link.conns.append(a)
+            p = ctx.Process(target=_worker, args=(r, size, port, model_type, model_dir, f"cuda:{first + r}", dtype,
+                                                 options, settings.batch_invariant, b, bool(experimental_prefix_tree),
+                                                 session_mark_dtype, settings.attention_backend), daemon=True)
+            try:
+                p.start()
+            finally:
+                b.close()  # the parent must see EOF if the worker exits before replying
+            link.procs.append(p)
+        _init(0, size, port, dev0)
+        link.group = dist.group.WORLD
+        local = backbones.get(model_type).load(model_dir, device=device, dtype=dtype, tp=(0, size), **options)
+        link.exchange("startup")
+    except BaseException:
+        link.abort()
+        raise
     log.info("tensor parallel over %d GPUs (cuda:%d to cuda:%d)", size, first, first + size - 1)
-    return TPBackbone(local, _Link(conns, procs))
+    return TPBackbone(local, link)
 
 # SPDX-License-Identifier: Apache-2.0

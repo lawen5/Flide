@@ -30,7 +30,7 @@ import numpy as np
 import torch
 
 from ... import settings
-from ..base import capture_progress
+from ..base import FlatGraphs, capture_progress
 from ..parallel import capture_mode, capturing, world
 from .meta import _Meta, vision_runs, window_ranges
 
@@ -177,7 +177,8 @@ class _SessionCtx:
         return Kc, Vc
 
 
-class GemmaGraphs:
+class GemmaGraphs(FlatGraphs):
+    flat_caches = ("graphs", "bgraphs", "igraphs")
     block_attention = True   # rounds of block-attention requests replay the graphs in `bgraphs`
     prefix_attention = True   # and prefix-attention ones (fourth field "prefix": the branches one way)
     alone_reads = True   # a sequence read whole under block attention, as its own request read at its last token
@@ -294,6 +295,30 @@ class GemmaGraphs:
         cost = [self.flat_cost(r) for r in reqs]
         return self.flat_rung(len(reqs), sum(c[0] for c in cost), sum(c[1] for c in cost))
 
+    @staticmethod
+    def _cache_name(blocks, images):
+        return ("igraphs" if images else "bgraphs") if blocks else "graphs"
+
+    def _flat_replay(self, reqs):
+        # Independent blocks may gather one position from their single branch.
+        if any(len(r) > 4 and r[4] is not None and
+               (len(r[1]) != 1 or len(r[4]) != 1 or (settings.batch_invariant and r[0])) for r in reqs):
+            return None
+        length = self.flat_shape(reqs)
+        media = any(len(r) > 2 and r[2] is not None for r in reqs)
+        if length is None or (media and not self.media):
+            return None
+        blocks = any(len(r) > 3 and r[3] for r in reqs)
+        images = blocks and media and self.bb.bidir and not self.bb.no_window
+        return length, blocks, images
+
+    def flat_graph_key(self, items):
+        replay = self._flat_replay(items)
+        if replay is None:
+            return None
+        length, blocks, images = replay
+        return self._cache_name(blocks, images), length
+
     def _body(self, L: int, blocks: bool = False, save: int = 0, images: bool = False):
         """`save`: the session store's sliding rows the replay writes ("fs" shapes); 0 for none. `images`: under block
         attention, the tokens of one image see each other on the sliding layers."""
@@ -357,8 +382,8 @@ class GemmaGraphs:
 
     @torch.inference_mode()
     def capture(self, L: int, blocks: bool = False, images: bool = False) -> bool:
-        graphs, failed = ((self.igraphs, self.ifailed) if images else (self.bgraphs, self.bfailed)) if blocks else \
-            (self.graphs, self.failed)
+        graphs = getattr(self, self._cache_name(blocks, images))
+        failed = (self.ifailed if images else self.bfailed) if blocks else self.failed
         if L in graphs:
             return True
         if L in failed:
@@ -431,15 +456,12 @@ class GemmaGraphs:
     def run_flat(self, reqs):
         """Final-norm hidden states at the last token of every branch of a round of (prefix, branches) requests, in
         request and branch order, one replay; None when the round does not fit."""
-        L = self.flat_shape(reqs)
-        blocks = any(len(r) > 3 and r[3] for r in reqs)
-        images = blocks and self.bb.bidir and not self.bb.no_window and any(len(r) > 2 and r[2] is not None for r in reqs)
-        if any(len(r) > 4 and r[4] is not None and (len(r[1]) != 1 or len(r[4]) != 1) for r in reqs):
-            return None   # positions to read: one, in a one-branch request (`alone_reads`)
-        if L is None or not self.capture(L, blocks, images):
+        replay = self._flat_replay(reqs)
+        if replay is None or not self.capture(*replay):
             return None
+        L, blocks, images = replay
         self._stage(reqs, L)
-        ((self.igraphs if images else self.bgraphs) if blocks else self.graphs)[L].replay()
+        getattr(self, self._cache_name(blocks, images))[L].replay()
         return self.out[: sum(max(1, len(r[1])) for r in reqs)].clone()
 
     def _stage(self, reqs, L: int) -> None:

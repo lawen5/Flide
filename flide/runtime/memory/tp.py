@@ -18,6 +18,9 @@ def worker_memory(bb, command, *args):
     """Synchronous startup operations. No weight or activation tensors cross the pipe."""
     if command == "layout":
         return bb.memory_spec(*args)
+    if command == "graph_keys":
+        graphs = bb.request_graphs()
+        return graphs.captured_flat_keys() if graphs is not None else set()
     if command == "profile":
         from .capacity import profile_batch
         spec, tokens, limit, index_bytes = args
@@ -37,6 +40,8 @@ def worker_memory(bb, command, *args):
 
 
 def _pages(rows):
+    if not isinstance(rows, ArenaRows):
+        raise ValueError("tensor parallel KV snapshots require pooled ArenaRows on every rank")
     return {k: (len(ids), (ids[::PAGE] // PAGE).astype(np.int32)) for k, ids in rows.rows.items()}
 
 
@@ -69,8 +74,15 @@ class ShardBatch:
         if io is None:
             sources = {j: _pages(entry.kv) for j, entry, _ in batch.resumes}
             targets = {j: _pages(save["kv"]) for j, save in batch.saved.items()}
+            if batch.marks.keys() - targets.keys():
+                raise ValueError("tensor parallel checkpoint writes require pooled destinations")
             return cls(jobs, batch.marks, sources, targets, False, count)
-        sources = {j: entry.states[pos].blocks for j, entry, pos in batch.resumes}
+        sources = {}
+        for j, entry, pos in batch.resumes:
+            mark = entry.states.get(pos)
+            if not isinstance(mark, PrefixCheckpoint) or mark.pool is not io.pool or mark.position != pos:
+                raise ValueError("tensor parallel resume requires a local pooled PrefixCheckpoint")
+            sources[j] = mark.blocks
         targets = {key: (mark.blocks, mark.shared_blocks) for key, (mark, _) in io.marks.items()}
         return cls(jobs, batch.marks, sources, targets, True, count, io.append_start, io.intermediate,
                    io.accumulator is not None)

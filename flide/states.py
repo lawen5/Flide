@@ -21,6 +21,8 @@ class ArenaRows:
     layer's from position 0 to the save point, a sliding layer's the last `window` before it). Indexing by layer gives
     that layer's (K, V), as an entry's `kv` dict does."""
 
+    borrowed = False
+
     def __init__(self, arena: KVArena, rows: dict):
         import torch
 
@@ -28,6 +30,14 @@ class ArenaRows:
         self.rows = rows
         self.dev = {k: torch.from_numpy(r).to(arena.device) for k, r in rows.items()}
         self.arena_bytes = sum(len(r) * arena.row_bytes[k] for k, r in rows.items())
+
+    def covers_from_zero(self, saved: int) -> bool:
+        """A truncated sliding window cannot reconstruct an earlier window."""
+        return bool(self.rows) and all(len(self.rows.get(k, ())) == saved for k in self.arena.row_bytes)
+
+    def prefix(self, length: int) -> ArenaRows:
+        """Borrow the first rows of a complete history. The caller pins the owning entry."""
+        return _PrefixRows(self, length)
 
     def __getitem__(self, layer: int):
         a = self.arena
@@ -54,6 +64,34 @@ class ArenaRows:
         if self.rows:
             self.arena.free(self.rows)
             self.rows, self.dev = {}, {}
+
+
+class _PrefixRows(ArenaRows):
+    """Read-only views into an existing entry's host and device indices."""
+
+    borrowed = True
+
+    def __init__(self, owner, length):
+        self.arena = owner.arena
+        self._owner = owner
+        self._rows = {k: ids[:length] for k, ids in owner.rows.items()}
+        self._dev = {k: ids[:length] for k, ids in owner.dev.items()}
+        self.arena_bytes = sum(len(r) * self.arena.row_bytes[k] for k, r in self._rows.items())
+
+    @property
+    def rows(self):
+        return self._rows if self._owner is not None and self._owner.rows else {}
+
+    @property
+    def dev(self):
+        return self._dev if self._owner is not None and self._owner.rows else {}
+
+    def write(self, layer, K, V):
+        raise RuntimeError("cannot overwrite a borrowed KV prefix")
+
+    def free(self):
+        self._owner = None
+        self._rows, self._dev = {}, {}
 
 
 class Views(dict):

@@ -17,7 +17,7 @@ The forward works on the HF weights with few, large kernels: projections that re
 one matrix product (the HF weights become views into the merged matrix, so no memory is added), the
 pointwise work between products runs in a few Triton kernels, the Gated DeltaNet kernels apply the
 decay gate, the beta sigmoid and grouped value heads themselves, and the convolution output is never
-concatenated and split again. The last layer runs at the read rows only.
+concatenated and split again. The last layer can restrict its queries to the read rows when they fit.
 """
 from __future__ import annotations
 
@@ -1171,8 +1171,10 @@ class Qwen35(Backbone):
         """Run the shared residual and FFN stream with packed or tree token mixing."""
         out = {0: h[reads[0]]} if 0 in reads else {}
         order = self.layer_order(top)
-        # the last layer only at the final reads, when nothing else reads after it
-        last = (top - 1 if top == self.num_layers and set(reads) <= {FINAL, 0}
+        # Multiple heads and repeated positions can request more rows than
+        # the workspace holds. Run the full layer then gather in read order.
+        last = (top - 1 if top == self.num_layers and FINAL in reads and set(reads) <= {FINAL, 0}
+                and reads[FINAL].numel() <= h.shape[0]
                 and self.layer_types[top - 1] != "linear_attention" and not order[-1][2] else -1)
         inplace = self._reuse_residual(embeds)
         h = self.stream(h)

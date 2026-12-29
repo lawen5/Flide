@@ -17,7 +17,7 @@ import time
 import numpy as np
 import torch
 
-from ..base import capture_progress
+from ..base import FlatGraphs, capture_progress
 from ..parallel import capturing
 from .meta import _Meta
 
@@ -29,7 +29,7 @@ BMAX = 1024
 REQUESTS = 64
 
 
-class Lfm2Graphs:
+class Lfm2Graphs(FlatGraphs):
     block_attention = False
     prefix_attention = False
 
@@ -89,8 +89,15 @@ class Lfm2Graphs:
         return self._rung(tokens, requests + branches, requests) if requests else None
 
     def flat_shape(self, reqs) -> int | None:
+        if any((len(r) > 2 and r[2] is not None and not self.media) or (len(r) > 3 and r[3])
+               or (len(r) > 4 and r[4] is not None) for r in reqs):
+            return None  # causal requests read at their branches' last tokens only
         cost = [self.flat_cost(r) for r in reqs]
         return self.flat_rung(len(reqs), sum(c[0] for c in cost), sum(c[1] for c in cost))
+
+    def flat_graph_key(self, items):
+        length = self.flat_shape(items)
+        return ("graphs", length) if length is not None else None
 
     def _body(self, L: int):
         dec = self.bb.decoder()
@@ -160,8 +167,6 @@ class Lfm2Graphs:
     def run_flat(self, reqs):
         """Final-norm hidden states at the last token of every branch of a round of (prefix, branches) requests, in
         request and branch order, one replay; None when the round does not fit."""
-        if any(len(r) > 3 and r[3] for r in reqs) or any(len(r) > 4 and r[4] is not None for r in reqs):
-            return None   # causal requests read at their branches' last tokens only
         L = self.flat_shape(reqs)
         if L is None or not self.capture(L):
             return None

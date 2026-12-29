@@ -1232,6 +1232,34 @@ def test_admission_does_not_discount_ineligible_cached_prefix():
     mgr.check_invariants()
 
 
+@pytest.mark.parametrize("media", ["positions", "offset", "vision"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_media_uses_cold_capacity_without_plain_text_lookup(media, cached):
+    from flide.formats.base import Plan, Read
+    from flide.runtime.memory.budget import WorkspaceCapacityError
+
+    eng = _admission_engine()
+    ws = eng.backbone.layer_workspace
+    limit = ws.token_limit(ws.storage.nbytes)
+    if cached:
+        # A tree can resolve these keys, but the packed fallback cannot.
+        eng.experimental_prefix_tree = eng.backbone.multimodal_radix_resume = True
+        eng.sessions = SimpleNamespace(store=None)
+    attr = {"positions": torch.arange(limit).expand(3, -1), "offset": 3, "vision": object()}[media]
+    large = Plan([8] * limit, [[1]], (Read(None),), **{media: attr})
+    large.media_keys = ("image",)
+    small = Plan([7] * 8, [[11]], (Read(None),), offset=1)
+    assert eng.plan_round([small, large]).count == 1
+    with pytest.raises(WorkspaceCapacityError, match="workspace limit"):
+        eng.plan_round([large])
+    eng._model_context = 8
+    with pytest.raises(WorkspaceCapacityError, match="model context limit"):
+        eng.plan_round([small])
+    eng._model_context = 9
+    req, = eng.plan_round([small]).requests
+    assert req.mark is req.chunk is None and req.packed.tokens == 9
+
+
 @pytest.mark.parametrize("attention", ["causal", "blocks", "set"])
 def test_admission_prices_independent_sequences_per_job(attention):
     from flide.formats.base import Plan, Read
@@ -1273,11 +1301,42 @@ def test_independent_sequences_require_a_captured_graph_for_the_actual_batch(mon
         flat_cost=lambda item: (len(item[0]) + 1,), flat_rung=lambda n, tokens: tokens,
         flat_shape=lambda items: sum(len(item[0]) + 1 for item in items),
         graphs={("flat", length + 1): object()})
+    graphs.can_replay_flat = lambda items: ("flat", graphs.flat_shape(items)) in graphs.graphs
     eng._diagnostic_graphs = graphs
     with pytest.raises(WorkspaceCapacityError):
         eng.plan_round([plan])
     graphs.graphs["flat", 2 * (length + 1)] = object()
     assert eng.admit_round([plan]) == 1
+
+
+@pytest.mark.parametrize("backend", ["qwen2", "gemma4"])
+def test_oversize_sequence_uses_backend_graph_contract_and_runs_alone(backend, monkeypatch):
+    from flide import settings
+    from flide.backbones.gemma4.graphs import GemmaGraphs
+    from flide.backbones.qwen2.graphs import Qwen2Graphs
+    from flide.formats.base import Plan, Read
+    from flide.runtime.memory.budget import WorkspaceCapacityError
+
+    monkeypatch.setattr(settings, "batch_invariant", False)
+    eng = _admission_engine()
+    ws = eng.backbone.layer_workspace
+    length = ws.token_limit(ws.storage.nbytes)
+    plan = Plan([], [[1] * length], (Read(None),), attention="blocks")
+    small = Plan([7] * 8, [[11]], (Read(None),))
+    if backend == "qwen2":
+        graphs = Qwen2Graphs.__new__(Qwen2Graphs)
+        graphs.graphs = {}
+    else:
+        graphs = GemmaGraphs.__new__(GemmaGraphs)
+        graphs.ladder, graphs.bmax, graphs.best = (160, 320), 16, None
+        graphs.graphs, graphs.bgraphs, graphs.igraphs = {}, {}, {}
+    eng._diagnostic_graphs = graphs
+    with pytest.raises(WorkspaceCapacityError):
+        eng.plan_round([plan])
+    cache, key = graphs.flat_graph_key(eng._alone_items(plan, graphs))
+    getattr(graphs, cache)[key] = object()
+    assert eng.plan_round([plan, small]).count == 1
+    assert eng.plan_round([small, plan]).count == 1
 
 
 def test_online_memory_admission_waits_and_rejects_before_launch(monkeypatch):
@@ -1326,6 +1385,38 @@ def test_online_memory_admission_waits_and_rejects_before_launch(monkeypatch):
     assert batcher.memory_wait_s > 0
     assert not eng.memory_manager.busy_blocks()
     eng.memory_manager.check_invariants()
+
+
+def test_online_oversize_media_does_not_fail_neighboring_requests(monkeypatch):
+    from flide.runtime.engine import Plan, Read
+    from flide.runtime.memory.budget import WorkspaceCapacityError
+    from flide.runtime.online import Batcher
+    from flide.runtime.schedule import schedule
+
+    eng = _admission_engine()
+    eng.format = SimpleNamespace(for_thread=lambda: None)
+    ws = eng.backbone.layer_workspace
+    seen = []
+
+    def launch(plans, mode, *, reserved):
+        requests = [r.request for r in reserved.requests]
+        schedule(plans, eng.budget, workspace=ws, requests=requests, indexed=False)
+        seen.extend(p.prefix[0] for p in plans)
+        return plans
+
+    monkeypatch.setattr(eng, "forward_launch", launch)
+    monkeypatch.setattr(eng, "forward_collect", lambda ps: ([p.prefix[0] for p in ps], ["packed"]*len(ps)))
+    batcher = Batcher(eng, planners=1, window_ms=30, max_round_tokens=1024)
+    batcher._planned(3)
+    length = ws.token_limit(ws.storage.nbytes)
+    a = batcher.forward(Plan([1]*100, [[11]], (Read(None),)))
+    b = batcher.forward(Plan([2]*length, [[12]], (Read(None),), positions=torch.arange(length).expand(3, -1)))
+    c = batcher.forward(Plan([3]*100, [[13]], (Read(None),)))
+    with pytest.raises(WorkspaceCapacityError):
+        b.result(3)
+    assert a.result(3)[0] == 1 and c.result(3)[0] == 3
+    assert sorted(seen) == [1, 3]
+    assert batcher.memory_rejections == 1 and not batcher.runtime_capacity_errors
 
 
 def test_admission_counts_only_distinct_pinned_blocks():
@@ -1380,6 +1471,7 @@ def test_admission_checks_captured_graph_and_pending_blocks():
 
     eng = _admission_engine()
     graphs = SimpleNamespace(flat_shape=lambda items: 1024, whole=lambda item: False, graphs={})
+    graphs.can_replay_flat = lambda items: ("flat", graphs.flat_shape(items)) in graphs.graphs
     eng._diagnostic_graphs = graphs
     eng._flat_item = lambda p, g: (p.prefix, p.suffixes, None)
     large = Plan([7]*960, [[1]], (Read(None),))
