@@ -34,8 +34,10 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
 
 from ..states import PAGE, ArenaRows, Entry, KVArena, _bytes  # noqa: F401  (the session cache's entries)
+from .memory.budget import WorkspaceCapacityError
 from .memory.checkpoint import StreamCheckpoint
 
 
@@ -377,55 +379,85 @@ class SessionCache:
                 "returning": self.returning}
 
 
+def check_stream_budget(key, size, budget):
+    """A managed stream must fit in full, including inherited KV pages."""
+    if size > budget:
+        raise WorkspaceCapacityError(
+            f"stream {key!r} needs {size} bytes of history blocks, --stream-cache-gb allows {budget} bytes")
+
+
 class Streams:
     """Live streams (formats.base.Stream) by key: each one's start (the tokens it was opened with), every token it
     holds, and the backbone state before its last token (an Entry), where its next part resumes, computing that token
     again. When the held states pass `budget` bytes the streams fed least recently go first. A stream that ended or
     went is remembered for a while (`GHOSTS` keys), so a part that comes after is refused rather than taken for a new
-    stream's first."""
+    stream's first. Managed checkpoints must individually fit the budget before
+    publication. Dense legacy streams may keep their most recent entry."""
 
-    def __init__(self, budget: int):
+    def __init__(self, budget: int, *, pool=None):
         self.budget = budget
         self.held: OrderedDict = OrderedDict()   # key -> (start, tokens, entry)
         self.gone: OrderedDict = OrderedDict()   # key -> why it went
         self.used = 0
+        self._holding = False
+        # Other engines sharing the pool may need to evict an idle stream here.
+        self._lock = pool.manager._lock if pool is not None else nullcontext()
+
+    @contextmanager
+    def hold_round(self):
+        """An admitted continuation must survive earlier saves in the same round."""
+        self._holding = True
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._holding = False
+                self._trim()
 
     def get(self, key: str, *, touch=True):
         """(start, tokens, entry) of a held stream, None for a new key; ValueError for one that went."""
-        if key in self.gone:
-            raise ValueError(f"stream {key!r} {self.gone[key]}; open a new one")
-        held = self.held.get(key)
-        if held is not None and touch:
-            self.held.move_to_end(key)
-        return held
+        with self._lock:
+            if key in self.gone:
+                raise ValueError(f"stream {key!r} {self.gone[key]}; open a new one")
+            held = self.held.get(key)
+            if held is not None and touch:
+                self.held.move_to_end(key)
+                entry = held[2]
+                mark = entry.states.get(len(entry.tokens))
+                if isinstance(mark, StreamCheckpoint):
+                    mark.pool.streams.move_to_end(mark)
+            return held
 
     def put(self, key: str, start: list, tokens: list, entry) -> None:
         mark = entry.states.get(len(entry.tokens))
-        if isinstance(mark, StreamCheckpoint):
-            # Publish before replacing the previous snapshot. Its reader
-            # remains pinned until the current submission retires.
-            try:
-                mark.commit()
-            except BaseException:
-                mark.discard()
-                raise
-            mark.pool.streams = self
-        self._drop(key, None)
-        self.held[key] = (start, tokens, entry)
-        self.used += entry.bytes
+        with self._lock:
+            if isinstance(mark, StreamCheckpoint):
+                check_stream_budget(key, entry.bytes, self.budget)
+                # Publish before replacing the previous snapshot. Its reader
+                # remains pinned until the current submission retires.
+                try:
+                    mark.commit()
+                except BaseException:
+                    mark.discard()
+                    raise
+                mark.pool.streams[mark] = self, key
+            self._drop(key, None)
+            self.held[key] = (start, tokens, entry)
+            self.used += entry.bytes
+            if not self._holding:
+                self._trim()
+
+    def _trim(self):
         while self.used > self.budget and len(self.held) > 1:
             self._drop(next(iter(self.held)), f"went to make room (the held streams passed {self.budget} bytes)")
 
     def end(self, key: str) -> None:
-        self._drop(key, "ended")
+        with self._lock:
+            self._drop(key, "ended")
 
-    def evict_idle(self) -> bool:
-        for key, (_, _, entry) in self.held.items():
-            mark = entry.states.get(len(entry.tokens))
-            if isinstance(mark, StreamCheckpoint) and mark.idle():
-                self._drop(key, "went to make room in the block pool")
-                return True
-        return False
+    def evict_idle(self, key: str) -> None:
+        """The pool selected an idle checkpoint under its manager lock."""
+        self._drop(key, "went to make room in the block pool")
 
     def _drop(self, key: str, why: str | None) -> None:
         held = self.held.pop(key, None)
@@ -434,6 +466,7 @@ class Streams:
             entry = held[2]
             mark = entry.states.get(len(entry.tokens))
             if isinstance(mark, StreamCheckpoint):
+                del mark.pool.streams[mark]
                 mark.discard()
         if why is not None:
             self.gone[key] = why
@@ -442,8 +475,9 @@ class Streams:
 
     def clear(self) -> None:
         """Let every held stream go (/flush_cache): a later part of one is refused, not taken for a new stream's first."""
-        for key in list(self.held):
-            self._drop(key, "was let go by /flush_cache")
+        with self._lock:
+            for key in list(self.held):
+                self._drop(key, "was let go by /flush_cache")
 
     def stats(self) -> dict:
         return {"streams": len(self.held), "bytes": self.used}

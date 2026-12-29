@@ -32,7 +32,7 @@ from .memory.budget import WorkspaceCapacityError
 from .memory.attention_metadata import PackedMaps, chunk_map_bytes, tree_map_bytes
 from .memory.checkpoint import PrefixCheckpoint
 from ..formats.schema import SystemOneRequest
-from .session import BLOCK, KEEP, _Hashes, Entry, auto_bytes, reserve
+from .session import BLOCK, KEEP, _Hashes, Entry, auto_bytes, check_stream_budget, reserve
 from .tree_plan import PackedTokenTracker, TreeRequest, build_tree_plan
 from .radix_arena import RadixKVArena
 
@@ -294,7 +294,7 @@ class Engine:
         (Format.dtype), else bfloat16. `prefill_chunk`: tokens a long prefix runs in at a time on the packed path
         (`_prefill`), a multiple of 64; 0 runs every prefix whole. `stream_cache_gb`: the states of live streams
         (formats.base.Plan.stream) held at once, those fed least recently let go past it.
-        In tensor parallel mode, stream histories use the runtime pool on each rank.
+        Managed streaming formats and tensor parallel runs use local history blocks on each rank.
         Without prefix caching or chunking, only spare blocks up to this limit are allocated.
         `experimental_prefix_tree`: enable tree execution and cross-request prefix caching. On managed
         CUDA backbones, `session_cache_gb` limits workspace and KV/state blocks even when caching is off.
@@ -331,6 +331,8 @@ class Engine:
         self.streams = None   # session.Streams, made at a live stream's first part
         self.live_paths = {"graph": 0, "packed": 0}   # live streams' parts run each way
         self.tree_way = None   # how the last prefix-tree round ran (_run_tree): "graph" only when its graphs say so
+        if stream_cache_gb < 0:
+            raise ValueError("--stream-cache-gb must be nonnegative")
         self.stream_bytes = int(stream_cache_gb * 2 ** 30)
         if share is not None:
             self._join(share, model, format, budget, format_options)
@@ -614,7 +616,9 @@ class Engine:
         dev = self.backbone.device
         minimum = self.sessions.min_tokens if self.sessions is not None else None
         chunk = self.prefill_chunk if getattr(self.backbone, "chunked_prefill", False) else 0
-        stream_bytes = (getattr(self, "stream_bytes", 0) if self._tp_pool and self._memory_spec.recurrent
+        # Text-only formats with no chunking or prefix cache keep a workspace-only budget.
+        streaming = self._tp_pool or getattr(getattr(self, "format", None), "live_streams", False)
+        stream_bytes = (getattr(self, "stream_bytes", 0) if streaming and self._memory_spec.recurrent
                         and getattr(self.backbone, "chunked_prefill", False) else 0)
 
         def capacity(available, peak=0):
@@ -696,6 +700,7 @@ class Engine:
         from .memory.block_pool import BlockPool
 
         pool = BlockPool(self._memory_spec, self.init_memory_manager(budget), self.sessions)
+        pool.memory_profile = getattr(getattr(self.backbone, "_local", self.backbone), "memory_profile", None)
         if pool.store is not None:
             self._bind_store(pool.store)
         elif self.sessions is not None:
@@ -1791,8 +1796,8 @@ class Engine:
                     if p.stream.key in streams:
                         return
                     streams.add(p.stream.key)
-                    request = self._stream_request(self._stream_part(p, preview=True), allow_graph=True)
-                    if not room.add(request.mark, request.stream_blocks):
+                    request = self._stream_request(self._stream_part(p, preview=True), room=room)
+                    if request is None:
                         return
                     yield request
                     continue
@@ -1997,7 +2002,8 @@ class Engine:
         if self.streams is None and not preview:
             from .session import Streams
 
-            self.streams = Streams(self.stream_bytes)
+            pool = self.runtime_pool if self._uses_stream_pool() else None
+            self.streams = Streams(self.stream_bytes, pool=pool)
         held = self.streams.get(s.key, touch=not preview) if self.streams is not None else None
         if held is not None and held[0] != list(p.prefix):
             raise ValueError(f"stream {s.key!r}: a part's start must be the one the stream was opened with")
@@ -2027,7 +2033,13 @@ class Engine:
                 "graph": (tokens, start, entry, None if s.end else P - 1, media, [P + q for q in reads[0].positions])
                 if one else None}
 
-    def _stream_request(self, part, *, allow_graph=False):
+    def _uses_stream_pool(self):
+        pool = getattr(self, "runtime_pool", None)
+        return bool(pool is not None and pool.layers and (
+            pool.blocks or getattr(self, "_tp_pool", False)
+            or getattr(getattr(self, "format", None), "live_streams", False)))
+
+    def _stream_request(self, part, *, room=None):
         """Price the live suffix, replayed token and dummy branch against the actual history."""
         p = part["plan"]
         ws = getattr(self.backbone, "layer_workspace", None)
@@ -2037,29 +2049,39 @@ class Engine:
         live = end - start + 1
         levels = 1 + int(save is not None)
         pool = ws.pool
-        source, private = None, 0
-        if getattr(self, "_tp_pool", False) and (start or save is not None):
-            # A worker must never deserialize rank zero's KV or recurrent tensors.
-            if not pool.layers or not pool.blocks:
-                raise WorkspaceCapacityError("tensor parallel streams require recurrent history blocks")
+        source, retained = None, 0
+        if self._uses_stream_pool() and (start or save is not None):
+            if save is not None and self.stream_bytes <= 0:
+                raise WorkspaceCapacityError(
+                    "--stream-cache-gb must be positive to retain live stream history blocks")
+            if not pool.blocks:
+                raise WorkspaceCapacityError("live streams require recurrent history blocks")
             if start:
                 source = part["entry"].states[start]
                 if not isinstance(source, PrefixCheckpoint) or source.pool is not pool:
-                    raise ValueError("invalid tensor parallel stream checkpoint")
+                    raise ValueError("invalid stream checkpoint")
             if save is not None:
-                private = pool.required(save) - start // pool.rows
+                retained = pool.required(save)
             maps = PackedMaps.prefix(end, start, () if save is None else (save,), pool.rows)
             limit = maps.limit(ws, levels)
         else:
-            # Single-device live graphs and packed execution share dense snapshots.
+            # No history for a terminal first part. Unmanaged formats can use dense snapshots.
             maps = PackedMaps()
             limit = ws.token_limit(ws.storage.nbytes, levels, end if start or save is not None else 0)
-        if live > limit:
+        layout = None
+        if live <= limit:
+            layout = PackedLayout(live, levels, maps, limit)
+        else:
             replay = getattr(getattr(self, "_diagnostic_graphs", None), "can_replay_live", None)
-            if allow_graph and part["graph"] is not None and callable(replay) and replay([part["graph"]]):
-                return RequestPlan(p)
-            raise WorkspaceCapacityError(f"live stream needs {live} tokens, workspace limit {limit}")
-        return RequestPlan(p, source, packed=PackedLayout(live, levels, maps, limit), stream_blocks=private)
+            if not (room is not None and not self._uses_stream_pool() and part["graph"] is not None
+                    and callable(replay) and replay([part["graph"]])):
+                raise WorkspaceCapacityError(f"live stream needs {live} tokens, workspace limit {limit}")
+        # Retention includes inherited pages. Only private blocks need a new lease.
+        private = retained - start // pool.rows if retained else 0
+        fits = room is None or room.add(source, private)
+        if retained:
+            check_stream_budget(p.stream.key, retained * pool.block_bytes, self.stream_bytes)
+        return RequestPlan(p, source, packed=layout, stream_blocks=private) if fits else None
 
     def _stream_packed(self, part: dict, stack, reserved=None) -> tuple:
         """One part, packed, with a dummy branch of one token (the reads shifted into the prefix): (head outputs on their
@@ -2075,21 +2097,11 @@ class Engine:
         job = Job(tokens, [[tokens[-1]]], [shifted],
                   start=part["start"], resume=part["entry"], marks=() if mark is None else (mark,),
                   prefix_media=part["media"])
-        if getattr(self, "_tp_pool", False) and (job.start or job.marks):
+        if self._uses_stream_pool() and (job.start or job.marks):
             ws = self.backbone.layer_workspace
             pool, layout = ws.pool, request.packed
-            if reserved is None:
-                # Offline callers use the same pin and reservation protocol as the batcher.
-                plan = ExecutionPlan(1, (request,))
-                while True:
-                    if RoundCapacity(pool).add(request.mark, request.stream_blocks):
-                        owner = pool.reserve_round(plan)
-                        if owner is not None:
-                            break
-                    if not wait_for_capacity(pool.manager, retiring_only=True):
-                        raise WorkspaceCapacityError("cannot reserve tensor parallel stream history")
-                stack.enter_context(owner)
-                reserved = owner.inputs
+            if reserved is None or layout is None:
+                raise WorkspaceCapacityError("live stream has no packed reservation")
             stack.enter_context(ws.borrow(job.tokens, layout.levels, index_bytes=layout.maps.nbytes))
             inputs = ws.input_buffer(job.tokens * PACKED_INPUT_BYTES) if ws.packed_inputs else None
             batch = pack([job], self.backbone.device, indexed_context=True, input_buffer=inputs)
@@ -2099,7 +2111,13 @@ class Engine:
                 batch.cache["state_io"] = io
                 hidden = self.backbone.forward(batch)
         else:
-            batch = pack([job], self.backbone.device)
+            ws = getattr(self.backbone, "layer_workspace", None)
+            inputs = None
+            if ws is not None and ws.pool is not None and ws.packed_inputs:
+                context = len(tokens) if job.start or job.marks else 0
+                stack.enter_context(ws.borrow(job.tokens, 1 + bool(job.marks), context))
+                inputs = ws.input_buffer(job.tokens * PACKED_INPUT_BYTES)
+            batch = pack([job], self.backbone.device, input_buffer=inputs)
             hidden = self.backbone.forward(batch)
         groups = [g for g in batch.groups if not (force_final and g.layer is FINAL)]
         ys = [self._host(self.heads[g.head](hidden[g.layer][g.start: g.end]) if g.head is not None
@@ -2123,13 +2141,45 @@ class Engine:
             self.streams.put(s.key, list(part["plan"].prefix), tokens, Entry(tokens[: len(tokens) - 1], *saved))
         return [[rows[r] for r in range(len(rows))], len(part["pre"])]
 
+    def _reserve_streams(self, plans):
+        """Offline streams use the same protected readers and mandatory writes as online rounds."""
+        pool = self.runtime_pool
+        results = []
+        while len(results) < len(plans):
+            remaining = plans[len(results):]
+            try:
+                while True:
+                    plan = self.plan_round(remaining)
+                    owner = pool.reserve_round(plan) if plan.count else None
+                    if owner is not None:
+                        break
+                    if not wait_for_capacity(pool.manager, retiring_only=True):
+                        raise WorkspaceCapacityError("cannot reserve live stream history")
+            except (ValueError, WorkspaceCapacityError) as exc:
+                results.append((exc, "packed"))
+                continue
+            with owner:
+                results.extend(self._streams(remaining[:plan.count], owner.inputs))
+        return results
+
     def _streams(self, plans: Sequence[Plan], reserved=None) -> list:
         """Parts of live streams in the order given: per part (its output or the error it was refused with, "graph" or
         "packed"). A stream's parts run one after another; parts of different streams that the graphs take run
         together, one replay a round, only beside parts that alone would take the same graph, so a part's numbers never
         depend on what runs beside it. The others run packed, one at a time."""
-        graphs = getattr(self.backbone, "request_graphs", lambda: None)()
-        live = not getattr(self, "_tp_pool", False) and hasattr(graphs, "live_shape")
+        if self._uses_stream_pool():
+            if reserved is None:
+                return self._reserve_streams(plans)
+            if self.streams is not None:
+                with self.streams.hold_round():
+                    return self._run_streams(plans, reserved)
+        return self._run_streams(plans, reserved)
+
+    def _run_streams(self, plans, reserved):
+        graphs = getattr(self, "_diagnostic_graphs", None)
+        if graphs is None:
+            graphs = getattr(self.backbone, "request_graphs", lambda: None)()
+        live = not self._uses_stream_pool() and hasattr(graphs, "live_shape")
         out: list = [None] * len(plans)
         todo = list(range(len(plans)))
         while todo:
@@ -2159,13 +2209,13 @@ class Engine:
             for T, rs in rounds.items():
                 for r in rs:
                     try:
-                        got = graphs.run_live([q["graph"] for _, q in r])
+                        got = graphs.run_live([part["graph"] for _, part in r])
                     except Exception as exc:   # the round's error, each of its parts'
                         for i, _ in r:
                             out[i] = (exc, "graph")
                         continue
                     for (i, part), res in zip(r, got if got is not None else [None] * len(r)):
-                        out[i] = self._stream_one(part, res)
+                        out[i] = self._stream_one(part, res, reserved.select([i]) if reserved else None)
         return out
 
     def _stream_one(self, part: dict, res, reserved=None) -> tuple:

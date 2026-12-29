@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from itertools import groupby
 from contextlib import ExitStack, contextmanager
 from types import MappingProxyType
@@ -48,9 +49,11 @@ class BlockPool:
         self.manager, self.cache, self.mark_dtype = manager, cache, spec.mark_dtype
         self.io_type = spec.io_type or BlockIO
         self.device = torch.device(manager.device)
+        self.memory_profile = None
         self.saved = self.saved_tokens = self.resumed = self.skipped = 0
         self.store = None
-        self.streams = None
+        # Engines sharing this backbone can use the same stream key independently.
+        self.streams = OrderedDict()  # StreamCheckpoint -> (owning Streams, local key)
         if spec.paged or not spec.attention:
             from .kv_arena import KVArena, PAGE
 
@@ -108,6 +111,24 @@ class BlockPool:
             off = end
         assert off == data.shape[1]
 
+    def copy_cached(self, source, mark, start, end):
+        """Copy only valid tail rows, once per group of equal-shaped layers."""
+        page = self.rows
+        while start < end:
+            block, offset = divmod(start, page)
+            idx = len(self.layers) + block
+            src, dst = source.blocks[idx], mark.blocks[idx]
+            size = min(end - start, page - offset)
+            if src == dst:
+                raise ValueError("cannot overwrite a shared KV page")
+            rows = slice(offset, offset + size)
+            for planes in self.kv_planes:
+                view = planes[dst, :, rows]
+                view.copy_(planes[src, :, rows])
+                if self.memory_profile is not None:
+                    self.memory_profile.copies["kv_cow"] += view.nbytes
+            start += size
+
     def make_workspace(self, spec):
         from .workspace import LayerWorkspace
         budget = self.manager.budget
@@ -155,7 +176,8 @@ class BlockPool:
                     layout = item.request.chunk
                     count = layout.private_blocks if layout else item.request.stream_blocks
                     if count:
-                        item.writer = reservation.retain(self._reserve_history(count))
+                        item.writer = reservation.retain(self._reserve_history(
+                            count, stream=bool(item.request.stream_blocks)))
                         if item.writer is None:
                             return None
                 ready = True
@@ -170,15 +192,34 @@ class BlockPool:
             return None
         return self._reserve(count)
 
-    def _reserve_history(self, count):
-        """Only mandatory histories may displace idle streams, after prefix eviction."""
-        writer = self._reserve(count)
-        if writer is None and self.streams is not None:
-            with self.manager._lock:
-                if count <= self.blocks - self.manager.busy_count():
-                    while writer is None and self.streams.evict_idle():
-                        writer = self._reserve(count)
-        return writer
+    def _reserve_history(self, count, *, stream=False):
+        """Only mandatory writes may reclaim streams. Stream writers prefer idle
+        streams over prefixes, chunk histories prefer idle prefixes over streams.
+        All readers in the round are pinned before any writer reaches this point.
+        """
+        with self.manager._lock:
+            blocks = self.manager._pools[1]
+            if blocks.free >= count or not self.streams:
+                return self._reserve(count)
+            if not stream:
+                writer = self._reserve(count)
+                if writer is not None:
+                    return writer
+            else:
+                self.manager.collect()
+            if count > self.blocks - self.manager.busy_count():
+                return None
+            while blocks.free < count:
+                victim = next((owner for mark, owner in self.streams.items() if mark.idle()), None)
+                if victim is None:
+                    break
+                streams, key = victim
+                streams.evict_idle(key)
+                if not stream:
+                    writer = self._reserve(count)
+                    if writer is not None:
+                        return writer
+            return self._reserve(count) if stream else None
 
     def _reserve(self, count):
         demand = Demand(state_slots=count)
@@ -232,6 +273,17 @@ class BlockPool:
     @contextmanager
     def prepare(self, requests, reads, stack, *, resumes=(), tree=None, required=False, reserved=None, stream=False):
         """Keep writers alive through insertion. Close their write guards before publishing."""
+        with self.writable_marks(requests, reads, stack, resumes=resumes, tree=tree, required=required,
+                                 reserved=reserved, stream=stream) as marks:
+            io = self.io_type(self, reads, marks)
+            try:
+                yield io
+            finally:
+                io._active = False
+
+    @contextmanager
+    def writable_marks(self, requests, reads, stack, *, resumes=(), tree=None, required=False, reserved=None, stream=False):
+        """Guard private destinations, including graph writes that need no device-side block map."""
         marks = {}
         # In a tree, reserve ancestors first so descendants can share their full blocks.
         requests = list(requests)
@@ -272,13 +324,13 @@ class BlockPool:
                 needed = self.required(pos) - count
                 writer = reserved
                 if writer is None:
-                    writer = self._reserve_history(needed) if required else self.acquire(pos, count)
+                    writer = self._reserve_history(needed, stream=stream) if required else self.acquire(pos, count)
                 if required and writer is None:
                     while writer is None and needed <= self.blocks:
                         # A collector can finish between a failed reservation
                         # and this check. Always retry once before rejecting.
                         retry = wait_for_capacity(self.manager, retiring_only=True)
-                        writer = self._reserve_history(needed)
+                        writer = self._reserve_history(needed, stream=stream)
                         if not retry:
                             break
                     if writer is None:
@@ -306,11 +358,7 @@ class BlockPool:
                 if tree is not None or forks:
                     sources[key] = mark
                 marks[key, pos] = mark, blocks[0]
-            io = self.io_type(self, reads, marks)
-            try:
-                yield io
-            finally:
-                io._active = False
+            yield marks
         # Only private blocks are writable during the forward. Once all guards
         # close, attach the read-only prefix to each lease in topological order.
         for mark, source_lease in inherit:
@@ -481,6 +529,8 @@ class BlockIO:
         for dst, src in zip(pair, (k, v)):
             dst[:self.stream_rows].copy_(src[:self.stream_rows])
         for entry, length, offset in self.external:
+            if self.pool.memory_profile is not None:
+                self.pool.memory_profile.restore(*entry.kv[layer], length)
             for dst, src in zip(pair, entry.kv[layer]):
                 dst[offset:offset+length].copy_(src[:length])
         return pair
@@ -518,21 +568,6 @@ class BlockIO:
             writes.append((self.marks[nid, pos][0], source, parts))
         self._writes(writes, workspace, [], sections, {}, count)
 
-    def _copy_cached(self, source, mark, start, end):
-        """Copy only valid tail rows, once per group of equal-shaped layers."""
-        page = self.pool.rows
-        while start < end:
-            block, offset = divmod(start, page)
-            idx = len(self.pool.layers) + block
-            src, dst = source.blocks[idx], mark.blocks[idx]
-            size = min(end - start, page - offset)
-            if src == dst:
-                raise ValueError("cannot overwrite a shared KV page")
-            rows = slice(offset, offset + size)
-            for planes in self.pool.kv_planes:
-                planes[dst, :, rows].copy_(planes[src, :, rows])
-            start += size
-
     def _writes(self, writes, workspace, header, sections, offsets, base):
         """One compact record per live span. The longest save reuses its read table."""
         page = self.pool.rows
@@ -542,7 +577,7 @@ class BlockIO:
             pos = max(self.append_start, mark.shared_blocks * page)
             end = mark.position
             if source is not None and pos < source.position:
-                self._copy_cached(source, mark, pos, source.position)
+                self.pool.copy_cached(source, mark, pos, source.position)
                 pos = source.position
             if pos >= end:
                 continue

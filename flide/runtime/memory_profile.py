@@ -8,7 +8,8 @@ from .memory.checkpoint import PrefixCheckpoint
 class MemoryProfile:
     def __init__(self):
         self.peaks = dict.fromkeys(("qkv", "gdn_projection", "gdn_states", "kv_context", "moe"), 0)
-        self.copies = dict.fromkeys(("kv_restore", "kv_snapshot", "gdn_snapshot", "conv_snapshot",
+        self.copies = dict.fromkeys(("kv_restore", "kv_snapshot", "kv_cow", "gdn_restore", "conv_restore",
+                                     "gdn_snapshot", "conv_snapshot",
                                      "radix_kv_clone", "radix_mark_clone"), 0)
 
     def peak(self, name, *tensors):
@@ -17,6 +18,10 @@ class MemoryProfile:
     def restore(self, k, v, rows):
         if rows:
             self.copies["kv_restore"] += rows * (k.nbytes // k.shape[0] + v.nbytes // v.shape[0])
+
+    def restore_state(self, states, conv):
+        self.copies["gdn_restore"] += _bytes(states)
+        self.copies["conv_restore"] += _bytes(conv)
 
     def snapshot(self, states=None, conv=None, kv=None):
         self.copies["gdn_snapshot"] += _bytes(states)

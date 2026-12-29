@@ -1,4 +1,5 @@
 """Admission and lease lifetimes for segmented requests on a managed backbone."""
+import copy
 import pickle
 from types import SimpleNamespace
 
@@ -14,17 +15,19 @@ from flide.runtime.memory.budget import WorkspaceCapacityError
 from flide.runtime.memory.tp import ShardBatch
 
 
-def _engine(blocks=32, *, tp=True):
+def _engine(blocks=32, *, tp=True, streaming=False):
     spec = MemorySpec(torch.float32, (AttentionSpec(0, (1, 8)),),
                       (RecurrentSpec(1, (1, 8, 8), (4, 8)),), ((256, 512, 64),),
                       io_type=GatedDeltaIO, packed_inputs=True)
     size = blocks * spec.block_layout()[0]
     cap = BlockPool.capacity_plan(spec, 1 << 20, None, tokens=128, chunk=0, model_limit=512,
-                                  requested=None, stream_bytes=size if tp else 0)
+                                  requested=None, stream_bytes=size if tp or streaming else 0)
     pool, replica = [BlockPool(spec, HybridMemoryManager(cap.budget), None) for _ in range(2)]
-    assert pool.blocks == (blocks if tp else 0)
+    assert pool.blocks == (blocks if tp or streaming else 0)
     ws, remote_ws = pool.make_workspace(spec), replica.make_workspace(spec)
     eng = Engine.__new__(Engine)
+    eng.format = SimpleNamespace(live_streams=streaming)
+    eng._memory_spec = spec
     eng.runtime_pool, eng.memory_manager = pool, pool.manager
     eng._slots = eng.streams = eng.sessions = eng.state_pool = None
     eng._tp_pool, eng._model_context, eng.stream_bytes = tp, 512, size
@@ -58,8 +61,9 @@ def _part(key, count, *, end=False, layer=None):
     return Plan(list(range(12)), [list(range(21, 21 + count))], (Read(None, layer),), stream=Stream(key, end))
 
 
-def test_pinned_stream_uses_local_state_and_releases_after_last_part():
-    eng = _engine()
+@pytest.mark.parametrize("tp", [False, True])
+def test_pinned_stream_uses_local_state_and_releases_after_last_part(tp):
+    eng = _engine(tp=tp, streaming=True)
     pool = eng.runtime_pool
     first = _part("s", 11, layer=1)
     assert eng.plan_round([first, first]).count == 1 and eng.streams is None
@@ -87,8 +91,9 @@ def test_pinned_stream_uses_local_state_and_releases_after_last_part():
     pool.manager.check_invariants()
 
 
-def test_failed_live_forward_keeps_committed_snapshot_and_rolls_back(monkeypatch):
-    eng = _engine()
+@pytest.mark.parametrize("tp", [False, True])
+def test_failed_live_forward_keeps_committed_snapshot_and_rolls_back(monkeypatch, tp):
+    eng = _engine(tp=tp, streaming=True)
     pool = eng.runtime_pool
     eng.run_plans([_part("s", 11)])
     before = eng.streams.get("s")
@@ -121,6 +126,22 @@ def test_stream_pressure_and_admission_do_not_change_lru():
     with pytest.raises(WorkspaceCapacityError, match="pinned"):
         eng.plan_round([_part("c", 55)])
     eng.memory_manager.check_invariants()
+
+
+def test_shared_backbone_can_reclaim_another_engines_idle_stream():
+    a = _engine(8, tp=False, streaming=True)
+    b = copy.copy(a)  # Same backbone, independent stream tables, as in Engine._join.
+    pool = a.runtime_pool
+    a.run_plans([_part("same", 11)])
+    b.run_plans([_part("same", 11)])
+    assert len(pool.streams) == 2 and pool.stats()["free_blocks"] == 0
+    assert b.run_plans([_part("same", 1)])[0][0][1] == 23
+    with pytest.raises(ValueError, match="went to make room"):
+        a.streams.get("same")
+    assert len(pool.streams) == 1
+    b.flush_caches()
+    assert not pool.streams and pool.stats()["free_blocks"] == pool.blocks
+    pool.manager.check_invariants()
 
 
 def test_optional_writes_never_evict_streams_but_mandatory_history_can():
@@ -178,12 +199,144 @@ def test_live_capacity_exception_requires_the_exact_captured_graph():
         eng._stream_request(part)
 
 
-def test_tp_stream_with_no_history_blocks_fails_before_forward():
-    eng = _engine(blocks=0)
+@pytest.mark.parametrize("tp", [False, True])
+def test_stream_with_no_history_blocks_fails_before_forward(tp):
+    eng = _engine(blocks=0, tp=tp, streaming=True)
     with pytest.raises(WorkspaceCapacityError, match="history blocks"):
         eng.plan_round([_part("s", 1)])
     assert eng.plan_round([_part("s", 1, end=True)]).count == 1
     assert eng.streams is None
+
+
+def test_admitted_stream_is_protected_from_earlier_budget_eviction():
+    eng = _engine(tp=False, streaming=True)
+    eng.stream_bytes = 4 * eng.runtime_pool.block_bytes
+    eng.run_plans([_part("a", 11)])
+    got, _ = eng.run_plans([_part("b", 11), _part("a", 2, end=True)])
+    assert [v[1] for v in got] == [12, 23]
+    assert list(eng.streams.held) == ["b"]
+    eng.memory_manager.check_invariants()
+
+
+@pytest.mark.parametrize("tp", [False, True])
+def test_zero_stream_budget_rejects_only_parts_requiring_retention(tp):
+    eng = _engine(tp=tp, streaming=True)
+    eng.stream_bytes = 0  # Other uses of the shared pool can still have physical blocks.
+    with pytest.raises(WorkspaceCapacityError, match="--stream-cache-gb"):
+        eng.run_plans([_part("s", 1)])
+    assert eng.streams is None and not eng.runtime_pool.streams
+    assert eng.plan_round([_part("s", 1, end=True)]).count == 1
+    assert eng.runtime_pool.stats()["free_blocks"] == eng.runtime_pool.blocks
+    eng.memory_manager.check_invariants()
+
+
+@pytest.mark.parametrize("tp", [False, True])
+def test_stream_retention_includes_inherited_pages_and_preserves_previous_snapshot(tp):
+    eng = _engine(tp=tp, streaming=True)
+    pool = eng.runtime_pool
+    eng.stream_bytes = pool.required(25) * pool.block_bytes - 1
+    eng.run_plans([_part("s", 11)])
+    before = eng.streams.get("s")
+    # The private writer for 25 tokens fits, but the two inherited pages would
+    # put the retained snapshot one byte over the budget.
+    assert (pool.required(25) - 22 // pool.rows) * pool.block_bytes < eng.stream_bytes
+    invalid = _part("s", 3)
+    with pool._reserve(pool.stats()["free_blocks"]):
+        with pytest.raises(WorkspaceCapacityError, match="--stream-cache-gb"):
+            eng.plan_round([invalid])
+    with pytest.raises(WorkspaceCapacityError, match="--stream-cache-gb"):
+        eng.run_plans([invalid])
+    assert eng.streams.get("s") is before
+    assert eng.streams.used == pool.required(22) * pool.block_bytes
+    assert pool.stats()["cached_blocks"] == pool.required(22)
+    assert eng.run_plans([_part("s", 3, end=True)])[0][0][1] == 23
+    assert pool.stats()["free_blocks"] == pool.blocks
+    pool.manager.check_invariants()
+
+
+def test_stream_retention_trims_only_after_all_admitted_continuations():
+    eng = _engine(tp=False, streaming=True)
+    pool = eng.runtime_pool
+    eng.stream_bytes = 8 * pool.block_bytes
+    eng.run_plans([_part("a", 11), _part("b", 11)])
+    assert eng.streams.used == eng.stream_bytes
+    parts = [_part("a", 3), _part("b", 3)]
+    assert eng.plan_round(parts).count == 2
+    got, _ = eng.run_plans(parts)
+    assert [v[1] for v in got] == [23, 23]
+    assert list(eng.streams.held) == ["b"]
+    assert eng.streams.used == pool.required(25) * pool.block_bytes <= eng.stream_bytes
+    with pytest.raises(ValueError, match="went to make room"):
+        eng.plan_round([_part("a", 1)])
+    assert pool.stats()["cached_blocks"] == pool.required(25)
+    pool.manager.check_invariants()
+
+
+def test_stream_publication_rejects_oversized_checkpoint_before_replacing_old_one():
+    from contextlib import ExitStack
+    from flide.runtime.session import Entry
+
+    eng = _engine(tp=False, streaming=True)
+    pool = eng.runtime_pool
+    eng.stream_bytes = 4 * pool.block_bytes
+    eng.run_plans([_part("s", 11)])
+    previous = eng.streams.get("s")
+    with ExitStack() as stack:
+        with pool.writable_marks([(0, 25)], {}, stack, required=True, stream=True) as marks:
+            target = marks[0, 25][0]
+        with pytest.raises(WorkspaceCapacityError, match="--stream-cache-gb"):
+            eng.streams.put("s", previous[0], list(range(26)), Entry(range(25), {25: target}, {}))
+    assert eng.streams.get("s") is previous and list(pool.streams) == [previous[2].states[22]]
+    assert pool.stats()["free_blocks"] == pool.blocks - pool.required(22)
+    pool.manager.check_invariants()
+
+
+def test_stream_writes_reclaim_idle_streams_before_idle_prefixes_and_pin_all_readers():
+    from contextlib import ExitStack
+    from flide.runtime.radix_arena import RadixKVArena
+    from flide.runtime.session import Entry
+
+    eng = _engine(12, tp=False, streaming=True)
+    pool = eng.runtime_pool
+    pool.cache = RadixKVArena(pool.nbytes, min_tokens=1, final_only=True)
+    prefix = list(range(22))
+    with ExitStack() as stack:
+        with pool.prepare([(0, 22)], {}, stack) as io:
+            mark = io.marks[0, 22][0]
+        pool.cache.insert(Entry(prefix, {22: mark}, {}))
+    eng.run_plans([_part("reader", 11), _part("idle", 11)])
+    assert pool.stats()["free_blocks"] == 0
+    # Although "reader" is oldest, it is pinned before the first writer runs.
+    got, _ = eng.run_plans([_part("new", 11), _part("reader", 1, end=True)])
+    assert [v[1] for v in got] == [12, 23]
+    assert list(eng.streams.held) == ["new"]
+    assert pool.cache.peek_state(prefix) is mark
+    # Once all other stream blocks are pinned, fall back to the idle prefix.
+    eng.run_plans([_part("another", 11)])
+    got, _ = eng.run_plans([_part("new", 1), _part("another", 1, end=True)])
+    assert [v[1] for v in got] == [23, 23]
+    assert pool.cache.peek_state(prefix) is None
+    assert list(eng.streams.held) == ["new"]
+    pool.manager.check_invariants()
+
+
+def test_stream_budget_rejection_does_not_block_next_online_part():
+    from flide.runtime.online import Batcher
+
+    eng = _engine(tp=False, streaming=True)
+    eng.stream_bytes = 4 * eng.runtime_pool.block_bytes
+    eng.run_plans([_part("s", 11)])
+    eng.format.for_thread = lambda: eng.format
+    batcher = Batcher(eng, planners=1)
+    batcher._planned(2)
+    invalid = batcher.forward(_part("s", 3))
+    valid = batcher.forward(_part("s", 1, end=True))
+    with pytest.raises(WorkspaceCapacityError, match="--stream-cache-gb"):
+        invalid.result(timeout=3)
+    assert valid.result(timeout=3)[0][1] == 23
+    assert batcher.memory_rejections == 1 and batcher.memory_waits == batcher.runtime_capacity_errors == 0
+    assert not eng.runtime_pool.streams
+    eng.memory_manager.check_invariants()
 
 
 # SPDX-License-Identifier: Apache-2.0

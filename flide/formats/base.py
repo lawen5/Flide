@@ -180,6 +180,9 @@ class Format:
     # The longest request, in tokens, the family reads past the flat graphs' read slots (a stream read every step):
     # the whole-stream graphs up to it are captured at start (as the flat ones); None, they are captured on first use.
     whole_stream: int | None = None
+    # Formats producing Plan.stream can reserve continuation history at startup
+    # even when neither chunking nor cross-request prefix caching is enabled.
+    live_streams: bool = False
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:

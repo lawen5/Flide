@@ -108,7 +108,7 @@ def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens
         required = max(required, history(max(chunk + 1, (requested or 0) - 1)))
     target = requested or model_limit
     desired = count
-    # TP streams need rank-local state even when cross-request reuse is off.
+    # Streams need local state even when cross-request reuse is off.
     # Use only space left after provisioning the normal forward.
     stream_blocks = max(0, stream_bytes // block)
     if minimum is None:

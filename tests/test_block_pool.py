@@ -363,11 +363,18 @@ def test_dense_resume_reuses_single_state_and_zeros_only_cold_slot():
     entry = Entry(range(8), {8: {"S": {0: state}, "conv": {0: parts}}}, {})
     resumes = [(0, entry, 8)]
     p = torch.empty(0)
-    initial, history = dense_resume(0, resumes, p, 16, cold=False)
+    from flide.runtime.memory_profile import MemoryProfile
+
+    profile = MemoryProfile()
+    initial, history = dense_resume(0, resumes, p, 16, cold=False, profile=profile)
+    assert profile.copies["conv_restore"] == history.nbytes
+    assert profile.copies["gdn_restore"] == 0
     assert initial.shape == (1, *state.shape)
     assert initial.data_ptr() == state.data_ptr()
     assert torch.equal(history, torch.cat(parts).T)
-    initial, history = dense_resume(0, resumes, p, 16, cold=True)
+    initial, history = dense_resume(0, resumes, p, 16, cold=True, profile=profile)
+    assert profile.copies["conv_restore"] == 2 * history.nbytes
+    assert profile.copies["gdn_restore"] == state.nbytes
     assert torch.equal(initial[0], state)
     assert not initial[1].count_nonzero()
 

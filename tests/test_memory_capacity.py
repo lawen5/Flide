@@ -169,6 +169,23 @@ def test_automatic_budget_oom_stops_at_unsplittable_floor(monkeypatch):
     assert probes == [(256, None), (192, None)]
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_single_device_reserves_history_only_for_live_formats_without_cache_or_chunks(monkeypatch, streaming):
+    # Keep the recurrent spec, then switch chunking off before startup.
+    eng, _ = _profile_engine(monkeypatch, chunk=64)
+    eng.prefill_chunk = 0
+    eng.stream_bytes = 128 << 10
+    eng.format = SimpleNamespace(live_streams=streaming)
+    eng._plan_runtime_pool(1 << 20, (0, 0), (0, 0))
+    profile = eng.pool_profile
+    assert not profile["prefix_caching"]
+    assert eng._uses_stream_pool() is streaming
+    assert bool(profile["index_capacity_bytes"]) == streaming
+    assert bool(profile["cache_bytes"]) == streaming
+    assert profile["cache_bytes"] <= eng.stream_bytes
+    assert profile["committed_bytes"] <= 1 << 20
+
+
 def test_metadata_is_inside_workspace_budget():
     from flide.runtime.memory.budget import MemoryBudget, PoolSpec
 

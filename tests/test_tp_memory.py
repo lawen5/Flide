@@ -200,6 +200,7 @@ def test_replay_local_shard_with_real_hybrid_kernels(monkeypatch, precision):
     if precision == "fp32":
         # A single-device dense snapshot provides an independent continuation reference.
         eng._tp_pool = False
+        monkeypatch.setattr(eng, "_uses_stream_pool", lambda: False)
         monkeypatch.setattr(bb, "forward", original)
         monkeypatch.setattr(bb, "request_graphs", lambda: None)
         dense = [Plan(p.prefix, p.suffixes, p.reads, stream=Stream("dense", end=p.stream.end)) for p in parts]

@@ -1331,7 +1331,7 @@ class Qwen35(Backbone):
         if io is not None:
             S0, saved_conv, checkpoint = io.layer(i, resume_items, p, cold=lay["cold"])
         else:
-            S0, saved_conv = dense_resume(i, resume_items, p, cd, cold=lay["cold"])
+            S0, saved_conv = dense_resume(i, resume_items, p, cd, cold=lay["cold"], profile=profile)
             checkpoint = None
         fused = m.head_k_dim == 128
         with custom_device_ctx(x.device.index):

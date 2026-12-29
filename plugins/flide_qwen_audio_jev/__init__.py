@@ -114,6 +114,7 @@ class QwenAudioJev(Format):
         marker = self.tokenizer.convert_tokens_to_ids(prompt.STREAM_DECIDE)   # a streaming-trained Tiny's token
         known = self.rate == 16 and isinstance(marker, int) and marker != self.tokenizer.unk_token_id
         self.stream_marker = marker if known else None
+        self.live_streams = known
         self.whole_stream = self.max_length if known else None   # a streaming request reads past the flat graphs' slots
         self._fixed: dict[str, list[int]] = {}
         note = audio.pyav_note()

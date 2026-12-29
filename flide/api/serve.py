@@ -346,7 +346,8 @@ def add_parser(sub) -> None:
                    help="Managed CUDA pool budget per GPU in GiB for workspace and KV/state (0 or auto: automatic). "
                         "Use --prefix-tree for cross-request reuse. Other backbones: session cache size")
     s.add_argument("--stream-cache-gb", type=float, default=2.0,
-                   help="GPU memory for the states of live streams (stream_id); past it the streams fed least recently are let go")
+                   help="Live stream history limit per GPU in GiB. Managed streams share the runtime pool, "
+                        "evict least recently used streams, and require a positive limit to retain a part")
     s.add_argument("--session-min-tokens", type=int, default=None,
                    help="shortest prefix saved (inclusive, default 1024 with the unified pool, otherwise 2048 to 256 by model size)")
     s.add_argument("--prefix-tree", dest="experimental_prefix_tree", action="store_true",
