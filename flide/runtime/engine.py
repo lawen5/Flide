@@ -456,7 +456,6 @@ class Engine:
             self.backbone.set_midloop(midloop)
         self.heads = self.format.load_heads(self.backbone)
         self.eager_tokens = eager_tokens(config.model_type, self.backbone) if tp_size == 1 else None
-        mem = _gib(self.backbone.device)
         self.budget = budget or default_budget(_total_memory(device))
         self._budget_given = budget is not None
         if budget is None and self.budget != 65536:
@@ -526,6 +525,7 @@ class Engine:
             gc.collect()
             torch.cuda.empty_cache()
 
+        mem = _gib(self.backbone.device)
         graphs = getattr(self.backbone, "request_graphs", lambda: None)()
         self._diagnostic_graphs = graphs
         if kernels:
@@ -544,22 +544,32 @@ class Engine:
             and (dev_type != "cuda" or (self.sessions is not None and self._supports_tree_forward))
         )
         if graphs is not None and capture is not False:
-            # flat graphs take text and media requests alone or together; the sequence, branch and continuation
-            # graphs are for sessions (and requests the flat graphs do not take, captured when first needed)
+            # Flat graphs handle text and media. Sequence, branch and continuation
+            # graphs are primarily for backbones that keep session state.
             if hasattr(graphs, "capture_flat"):
                 graphs.capture_flat(max_tokens=limit)
-            if self.format.whole_stream and hasattr(graphs, "capture_whole"):   # else captured when first needed
+            if self.format.whole_stream and hasattr(graphs, "capture_whole"):
                 graphs.capture_whole(max_tokens=min(limit or self.format.whole_stream, self.format.whole_stream))
             if self.sessions is not None or not hasattr(graphs, "capture_flat"):
                 graphs.capture_all(max_tokens=limit)
             if self.sessions is not None and hasattr(graphs, "capture_sessions"):
                 graphs.capture_sessions()
-            if self.sessions is not None and hasattr(graphs, "capture_sflat"):
+            if pooled and self.sessions is not None and hasattr(graphs, "warm_sessions"):
+                graphs.warm_sessions(max_tokens=limit)
+            elif self.sessions is not None and hasattr(graphs, "capture_sflat"):
                 graphs.capture_sflat()
             # R1: In compat mode (no physical layer_shapes on arena), capture tree graphs BEFORE mem_graphs / _auto_cache
             # so _tree_buffers() and captured tree graphs are accounted for before sizing self.sessions.budget.
             if can_capture_tree and not defer_tree_capture:
                 graphs.capture_tree(max_tokens=limit)
+        if pooled and self.hit_graphs is not None:
+            max_suffix = min(limit or self.budget, self.budget)
+            self.hit_graphs.profile(self.backbone, spec, max_suffix,
+                                    model_limit=self._model_context, request_limit=self._requested_tokens)
+        if pooled and hasattr(self._diagnostic_graphs, "lock_capture"):
+            # Even capture=False fixes an empty replay set. The remaining device
+            # memory is about to be committed to the runtime pool.
+            self._diagnostic_graphs.lock_capture()
         mem_graphs = _gib(self.backbone.device)
         self._capture_on = capture is not False
         if self.sessions is not None and not auto and not pooled:
@@ -582,14 +592,16 @@ class Engine:
                 graphs.attach_tree_arena(self.sessions)
             if capture is not False:
                 graphs.capture_tree(max_tokens=limit)
-        n_graphs = len(getattr(graphs, "graphs", None) or {}) if graphs is not None else 0
+        n_graphs = sum(len(getattr(runner, key, None) or {}) for runner, key in (
+            (self._diagnostic_graphs, "graphs"), (self._diagnostic_graphs, "sgraphs"),
+            (self.hit_graphs, "graphs")))
         if kernels:
             kcache.progress(False)
         log.info("loaded %s as %s on %s in %.1fs", self.model_dir, family.name, config.model_type,
                  time.perf_counter() - t0)
         end = _gib(self.backbone.device)
-        log.info("memory: model %.2f GiB, graphs %.2f GiB (%d), sessions and work space %.2f GiB, reserved %.2f GiB, "
-                 "device used %.2f GiB",
+        log.info("memory: model %.2f GiB, graph warmup %.2f GiB, %d graphs ready, "
+                 "pool and final capture delta %.2f GiB, reserved %.2f GiB, device used %.2f GiB",
                  mem[0], mem_graphs[1] - mem[1], n_graphs, end[1] - mem_graphs[1], end[1], end[2])
 
     def _validate_chunk(self):
@@ -667,18 +679,53 @@ class Engine:
         profile = DeviceProfile(free, total, peak, graph_bytes, sampled)
         ranks = [profile, *(DeviceProfile(f, t, peak, 0, sampled) for f, t, peak, _ in workers)]
         available, limits = rank_budget(ranks, manual, KEEP)
-        plan = capacity(available, measurements["workspace_peak_bytes"]).after_profile(sampled, chunk)
+
+        def finalize(size):
+            return capacity(size, measurements["workspace_peak_bytes"]).after_profile(sampled, chunk)
+
+        # The device snapshot includes resident session/live samples. Only
+        # their unsampled shapes and discarded prefix probes need more space.
+        graphs = getattr(self, "_diagnostic_graphs", None)
+        hits = getattr(self, "hit_graphs", None)
+        session_plan = getattr(graphs, "graph_plan", None)
+        hit_plan = getattr(hits, "graph_plan", None)
+        plans = [p for p in (session_plan, hit_plan) if p is not None]
+        headroom = limits[0] - (manual or 0)
+        allowance = 0
+        for candidate in plans:
+            allowance += candidate.reserve(headroom - allowance, floor=peak)
+        try:
+            plan = finalize(available - (0 if manual is not None else allowance))
+        except WorkspaceCapacityError:
+            if not allowance or manual is not None:
+                raise
+            # Optional captures cannot displace the minimum runnable layout.
+            for candidate in plans:
+                candidate.reserve(0, floor=peak)
+            allowance = 0
+            plan = finalize(available)
+        limits[0] -= allowance
+        if manual is None:
+            available -= allowance
         self._pool_plan = plan
         if self._tp_pool:
             self.backbone.install_shards(self._memory_spec, plan.budget, self._init_planned_pool)
         else:
             self._init_planned_pool(plan.budget)
         pool = self.runtime_pool
+        if hit_plan is not None:
+            hits.bind(self.backbone)
         ws = self.backbone.layer_workspace
         self.pool_profile = dict(
             prefix_caching=self.sessions is not None, rank_available_bytes=limits, tp_size=len(ranks),
             mode="manual" if manual is not None else "auto", free_after_warmup=free,
             device_bytes=total, transient_peak_bytes=peak, graph_reserved_bytes=graph_bytes,
+            graph_sample_count=sum(len(p.sampled) for p in plans),
+            graph_planned_count=sum(len(p.shapes) for p in plans),
+            graph_estimate_bytes=sum(p.estimate_bytes for p in plans),
+            graph_additional_bytes=allowance,
+            graph_budget_skips=sum(p.skipped for p in plans),
+            hit_graph_budget_bytes=hit_plan.budget_bytes if hit_plan is not None else 0,
             **measurements,
             workspace_bytes=ws.allocated_bytes, accumulator_bytes=ws.accumulator_bytes,
             metadata_bytes=ws.metadata_bytes, input_capacity_bytes=ws.input_capacity,
@@ -991,7 +1038,7 @@ class Engine:
                         batch.marks = {j: marks for j, marks in batch.marks.items()
                                        if any((j, pos) in io.marks for pos in marks)}
                         if (self.hit_graphs is not None and direct and batch.n_jobs == 1
-                                and batch.n_prefix_tokens == 0 and not batch.marks and batch.n_tokens <= 128
+                                and batch.n_prefix_tokens == 0 and not batch.marks
                                 and not batch.vision and batch.media_rows is None and batch.pos3 is None):
                             hidden = self.hit_graphs.run(self.backbone, batch, io)
                         else:

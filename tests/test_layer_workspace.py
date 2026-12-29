@@ -190,13 +190,14 @@ def test_prefix_hit_graph_shares_eager_inputs_and_block_table(monkeypatch):
 
     from flide.backbones.pack import PACKED_INPUT_BYTES, Job, pack
     from flide.backbones.qwen35.gdn_io import GatedDeltaIO
+    from flide.backbones.graph_plan import GraphPlan
     from flide.backbones.qwen35.prefix_hit_graphs import PrefixHitGraphs
     from flide.formats.base import Read
     from flide.runtime.memory.checkpoint import PrefixCheckpoint
     from flide.states import Entry
 
     pool = SimpleNamespace(block_bytes=256, workspace_blocks=0, device="cpu", layers={0: 0},
-                           rows=64, storage=torch.empty(8, 256))
+                           rows=64, blocks=8, storage=torch.empty(8, 256))
 
     def workspace():
         return LayerWorkspace("cpu", 16384, pool, ((64, 0, 0),), packed_inputs=True,
@@ -210,7 +211,8 @@ def test_prefix_hit_graph_shares_eager_inputs_and_block_table(monkeypatch):
             assert io.block_table.data_ptr() == bb.layer_workspace.indices.data_ptr()
         else:
             io.packed(batch, bb.layer_workspace)
-        return {"ids": batch.input_ids, "pages": io.block_table, "state": io.mapping}
+        return {"ids": batch.input_ids, "pages": bb.layer_workspace.indices[:12].view(torch.int32),
+                "state": io.mapping}
 
     bb = SimpleNamespace(device="cpu", layer_workspace=workspace(), forward=forward,
                          _gdn_layout=lambda batch: {}, _attn_meta=lambda batch: None)
@@ -224,8 +226,14 @@ def test_prefix_hit_graph_shares_eager_inputs_and_block_table(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "CUDAGraph", capture)
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
-    monkeypatch.setattr(torch.cuda, "graph", lambda graph, **kw: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
+    monkeypatch.setattr("flide.backbones.qwen35.prefix_hit_graphs.capturing", lambda *a: nullcontext())
     graphs = PrefixHitGraphs()
+    graphs.graph_plan = GraphPlan("cpu", [8], retain=False)
+    graphs.graph_plan.profile(lambda _: True)
+    graphs.bind(bb)
+    assert tuple(graphs.graphs) == (8,)
+    uploaded = bb.layer_workspace.table_uploaded_bytes
 
     def run(token, blocks, n=8):
         ws = bb.layer_workspace
@@ -240,21 +248,21 @@ def test_prefix_hit_graph_shares_eager_inputs_and_block_table(monkeypatch):
             assert result["pages"].tolist() == [1, *blocks[1:]]
             assert result["state"].item() == blocks[0]
 
-    run(1, (0, 7, 3))  # warmup
-    run(2, (0, 7, 3))  # capture
+    run(1, (0, 7, 3))  # first hit already replays the startup graph
+    run(2, (0, 7, 3))
     run(3, (2, 7, 4), n=16)  # eager changes the final page
     run(4, (1, 7, 4))  # replay reads the same table and a different GDN state
     run(5, (0, 7, 3))  # only the last page needs uploading
-    assert graphs.replays == 3 and bb.layer_workspace.table_uploaded_bytes == 12 + 4 + 4
+    assert graphs.replays == 4 and bb.layer_workspace.table_uploaded_bytes - uploaded == 8 + 4 + 4
     assert captures == [bb.layer_workspace]
     bb.layer_workspace = workspace()
     run(6, (2, 5, 3))  # rebinding must never replay the old addresses
-    assert len(captures) == 2 and len(graphs.graphs) == 1
+    assert len(captures) == 1 and graphs.replays == 4
 
 
 @pytest.mark.skipif(not os.getenv("FLIDE_TEST_KNOWLINE") or not torch.cuda.is_available(),
                     reason="requires CUDA and KnowLine weights")
-def test_alternating_prefix_hit_graph_and_eager_forward():
+def test_alternating_prefix_hit_graph_and_eager_forward(monkeypatch):
     from flide.runtime.engine import Engine, Plan, Read
 
     eng = Engine(os.environ["FLIDE_TEST_KNOWLINE"], format="knowline", device="cuda:0",
@@ -264,9 +272,14 @@ def test_alternating_prefix_hit_graph_and_eager_forward():
     prefix = list(range(1024))
     short = Plan(prefix, [[7] * 8], (Read(None),))
     long = Plan(prefix, [[8] * 129], (Read(None),))  # above the hit graph limit
+    graphs = eng.hit_graphs
+    assert graphs.graph_plan.sampled == (128, 64) and 8 in graphs.graphs
+    monkeypatch.setattr(graphs, "_record", lambda *args: pytest.fail("late recording"))
     eng.run_plans([short])  # populate the prefix
-    eng.run_plans([short])  # warm up the hit shape
-    expected_short = eng.run_plans([short])[0]
+    with monkeypatch.context() as patch:
+        patch.setattr(eng, "hit_graphs", None)
+        expected_short = eng.run_plans([short])[0]
+    assert eng.run_plans([short])[0] == expected_short
     expected_long = eng.run_plans([long])[0]
     uploaded = ws.table_uploaded_bytes
     reused = ws.table_reused_bytes
@@ -275,6 +288,23 @@ def test_alternating_prefix_hit_graph_and_eager_forward():
     assert eng.run_plans([long])[0] == expected_long
     assert ws.table_uploaded_bytes == uploaded
     assert ws.table_reused_bytes - reused == 2 * (1 + (len(prefix) + ws.pool.rows - 1) // ws.pool.rows) * 4
+    # Change the number of pages and the read row, then shrink the table.
+    for n, position in ((1319, -1), (1319, -3), (1024, -2)):
+        plan = Plan(list(range(n)), [[position + 11] * 8], (Read(None, positions=(position,)),))
+        with monkeypatch.context() as patch:
+            patch.setattr(eng, "hit_graphs", None)
+            eng.run_plans([plan])
+            expected = eng.run_plans([plan])[0]
+        assert eng.run_plans([plan])[0] == expected
+    assert graphs.replays == 5
+    for plan in (Plan(prefix, [[2] * 7], (Read(None),)), Plan(prefix, [[2] * 8], (Read(None, layer=1),)),
+                 Plan(prefix, [[2] * 8], (Read(None, positions=(-2, -1)),)),
+                 Plan(prefix, [[2] * 4, [3] * 4], (Read(None),))):
+        with monkeypatch.context() as patch:
+            patch.setattr(eng, "hit_graphs", None)
+            expected = eng.run_plans([plan])[0]
+        assert eng.run_plans([plan])[0] == expected
+    assert graphs.replays == 5
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

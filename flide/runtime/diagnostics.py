@@ -30,6 +30,9 @@ def diagnostics(engine, *, memory_details: bool = False) -> dict:
     hits = getattr(engine, "hit_graphs", None)
     if hits is not None:
         graph_stats.update(hit_graphs=len(hits.graphs), hit_replays=hits.replays)
+        for field in ("budget_bytes", "used_bytes", "peak_capture_bytes", "budget_skips", "capture_failures"):
+            if hasattr(hits, field):
+                graph_stats["hit_graph_" + field] = getattr(hits, field)
     workspace = getattr(backbone, "layer_workspace", None)
     if workspace is not None:
         memory["layer_workspace"] = workspace.stats()

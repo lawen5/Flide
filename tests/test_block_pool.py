@@ -956,11 +956,12 @@ def test_oversize_branch_preserves_prefix_cache():
 def test_serial_and_mixed_forks_and_hit_graphs(monkeypatch):
     from flide import settings
     from flide.runtime.engine import Engine, Plan, Read
-    from flide.backbones.qwen35.prefix_hit_graphs import PrefixHitGraphs
 
     monkeypatch.setattr(settings, "batch_invariant", False)
-    eng = Engine(os.environ["FLIDE_TEST_KNOWLINE"], format="knowline", device="cuda:0", capture=False,
-                 experimental_prefix_tree=True, session_cache_gb=.5)
+    eng = Engine(os.environ["FLIDE_TEST_KNOWLINE"], format="knowline", device="cuda:0", capture=8,
+                 experimental_prefix_tree=True, session_cache_gb=.5, backbone_options={"cuda_graphs": True})
+    graphs, eng.hit_graphs = eng.hit_graphs, None
+    assert 2 in graphs.graphs
     plans = [Plan(list(range(2048)) + [i]*128, [[7, i]], (Read(None),)) for i in range(4)]
     for p in plans[:2]:
         eng.forward([p], mode="batch")
@@ -973,13 +974,13 @@ def test_serial_and_mixed_forks_and_hit_graphs(monkeypatch):
     assert mixed[0] == eng.forward([hot], mode="packed")[0][0]
     # A graph must reload both address tables and the live tokens.
     expected = [eng.run_plans([p])[0] for p in plans[:2]]
-    eng.hit_graphs = PrefixHitGraphs()
+    eng.hit_graphs = graphs
     for i in [0, 0, 1, 0]:
         if i == 1:
             # Reuse the input region for a different shape between graph replays.
             eng.run_plans([Plan([31]*91, [[11]*7], (Read(None),))])
         assert eng.run_plans([plans[i]])[0] == expected[i]
-    assert eng.hit_graphs.replays == 3
+    assert eng.hit_graphs.replays == 4
     eng.memory_manager.check_invariants()
 
 

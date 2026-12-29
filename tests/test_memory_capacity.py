@@ -169,6 +169,34 @@ def test_automatic_budget_oom_stops_at_unsplittable_floor(monkeypatch):
     assert probes == [(256, None), (192, None)]
 
 
+@pytest.mark.parametrize("manual,free", [(None, 190), (32, 190), (32, 60), (None, 60), (32, 109), (None, 97)])
+def test_hit_graph_headroom_is_separate_from_manual_pool_and_optional(monkeypatch, manual, free):
+    from flide.backbones import graph_plan
+    from flide.backbones.qwen35.prefix_hit_graphs import PrefixHitGraphs
+
+    mib = 1 << 20
+    eng, _ = _profile_engine(monkeypatch, budget=128, chunk=64)
+    eng.hit_graphs = PrefixHitGraphs()
+    probe = eng.hit_graphs.graph_plan = graph_plan.GraphPlan("cpu", [64, 32, 16, 8], retain=False)
+    snapshots = iter((160, 112, 112, 96))
+    monkeypatch.setattr(graph_plan, "_memory", lambda device: (next(snapshots, 96) * mib, 0, 0))
+    probe.profile(lambda _: True)
+    monkeypatch.setattr(eng.hit_graphs, "_record", lambda bb, n: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free * mib, 200 * mib))
+    eng._plan_runtime_pool(None if manual is None else manual * mib, (0, 0), (0, 0))
+    profile = eng.pool_profile
+    allowance = profile["hit_graph_budget_bytes"]
+    assert allowance == eng.hit_graphs.budget_bytes
+    assert profile["graph_sample_count"] == 2 and profile["graph_planned_count"] == 4
+    assert profile["graph_estimate_bytes"] == 96 * mib
+    expected, skipped = {190: (96, 0), 60: (0, 4), 109: (64, 2), 97: (64, 2)}[free]
+    assert allowance == expected * mib and probe.skipped == skipped
+    available = free * mib - profile["transient_peak_bytes"] - profile["safety_bytes"] - allowance
+    assert profile["rank_available_bytes"] == [available]
+    assert profile["budget_bytes"] == (manual * mib if manual else available)
+    assert profile["committed_bytes"] <= profile["budget_bytes"]
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 def test_single_device_reserves_history_only_for_live_formats_without_cache_or_chunks(monkeypatch, streaming):
     # Keep the recurrent spec, then switch chunking off before startup.

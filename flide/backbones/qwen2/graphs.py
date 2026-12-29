@@ -18,7 +18,7 @@ log = logging.getLogger("flide.graphs")
 
 LADDER = (32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 8192)
 MAX_READS = 256
-FULL = "full"   # graphs that read every row of the stream (a head over all positions), captured when first needed
+FULL = "full"   # graphs that read every row of the stream (a head over all positions)
 
 
 class Qwen2Graphs(FlatGraphs):
@@ -34,6 +34,7 @@ class Qwen2Graphs(FlatGraphs):
         self.graphs = {}
         self.failed = set()
         self.sessions = None
+        self.graph_plan = None
         self.lock = threading.Lock()
         with torch.cuda.device(self.device):
             self.pool = torch.cuda.graph_pool_handle()
@@ -164,17 +165,20 @@ class Qwen2Graphs(FlatGraphs):
         # requests and branches bound the runs of rows sharing a range: every branch is read once or more
         groups = self._request_limit(size) + (MAX_READS if full else self._read_limit(size)) + 1
         key = self._flat_key(size, full)
+        if self.capture_locked:
+            return self.graphs.get(key)
         return self._record(key, lambda: self._stage([([0] * (size - 2), [[0]], None)], size, full),
                             lambda: self._body(size, groups, full))
 
-    def _record(self, key, stage, body):
+    def _record(self, key, stage, body, *, warmup=True):
         if key in self.graphs:
             return self.graphs[key]
         if key in self.failed:
             return None
         try:
             stage()
-            body()
+            if warmup:
+                body()
             graph = torch.cuda.CUDAGraph()
             with capturing(graph, self.pool, capture_mode()):
                 output = body()
@@ -192,6 +196,8 @@ class Qwen2Graphs(FlatGraphs):
 
     @torch.inference_mode()
     def capture_flat(self, log_fn=None, max_tokens=None):
+        if self.capture_locked:
+            return
         t0 = time.perf_counter()
         report = log_fn or log.info
         with self.lock, torch.cuda.device(self.device):
@@ -210,11 +216,50 @@ class Qwen2Graphs(FlatGraphs):
     def capture_all(self, log_fn=None, max_tokens=None):
         self.capture_flat(log_fn, max_tokens)
 
+    @staticmethod
+    def _session_shapes(max_tokens):
+        from .session_graphs import CONTEXT_LADDER, MAX_STREAM
+
+        # Short continuations can follow any cached prefix. For longer
+        # forwards retain the matching cold bucket and the largest probe.
+        sizes = [s for s in LADDER if s <= MAX_STREAM and (max_tokens is None or s <= max_tokens)]
+        for size in reversed(sizes):
+            cold = next(c for c in CONTEXT_LADDER if c >= size)
+            for context in reversed(CONTEXT_LADDER):
+                # Suffixes can push the active size one bucket above the prefix.
+                if (size <= 128 or context in (cold, cold // 2)
+                        or (size == sizes[-1] and context == CONTEXT_LADDER[-1])):
+                    yield size, context
+
+    @torch.inference_mode()
+    def warm_sessions(self, max_tokens):
+        """Sample the largest active/context pairs before allocating the real KV arena."""
+        from ..graph_plan import GraphPlan
+        from .session_graphs import SessionGraphs
+
+        shapes = list(self._session_shapes(max_tokens))
+        if self.capture_locked or not shapes:
+            return
+        with self.lock, torch.cuda.device(self.device):
+            torch.cuda.current_stream().wait_event(self.done)
+            try:
+                self.sessions = SessionGraphs(self, self.backbone.kv_arena(0), None)
+            except torch.OutOfMemoryError:
+                if world() > 1:
+                    raise
+                log.warning("not enough memory for Qwen session graph buffers, using packed execution")
+                return
+            self.graph_plan = GraphPlan(self.device, shapes)
+            self.graph_plan.profile(lambda shape: self.sessions.capture(shape) is not None)
+            self.done.record()
+
     @torch.inference_mode()
     def capture_sflat(self):
         """Warm the largest session work space before the engine allocates its KV arena."""
         from .session_graphs import CONTEXT_LADDER, MAX_STREAM, SessionGraphs
 
+        if self.capture_locked:
+            return
         shape = MAX_STREAM, CONTEXT_LADDER[-1]
         key = ("warmup", *shape, settings.batch_invariant)
         with self.lock, torch.cuda.device(self.device):
@@ -254,7 +299,7 @@ class Qwen2Graphs(FlatGraphs):
     @torch.inference_mode()
     def run_flat(self, items):
         rung = self.flat_shape(items)
-        if rung is None:
+        if rung is None or (self.capture_locked and self._flat_key(*rung) not in self.graphs):
             return None
         size, full = rung
         with self.lock, torch.cuda.device(self.device):
@@ -275,8 +320,22 @@ class Qwen2Graphs(FlatGraphs):
 
         with self.lock, torch.cuda.device(self.device):
             self.done.synchronize()
-            self.graphs = {shape: graph for shape, graph in self.graphs.items() if len(shape) == 2}
-            self.failed = {shape for shape in self.failed if len(shape) == 2}
+            # Ordinary whole-read keys also have three components.
+            self.graphs = {k: graph for k, graph in self.graphs.items() if len(k) == 2 or k[-1] == FULL}
+            self.failed = {k for k in self.failed if len(k) == 2 or k[-1] == FULL}
+            if self.capture_locked:
+                if not capture or self.graph_plan is None or store is None:
+                    self.sessions = None
+                    return
+                # Reuse the measured index storage. Only sampled shapes have
+                # already compiled and warmed up their kernels.
+                self.sessions.store, self.sessions.cache = store, sessions
+                sampled = self.graph_plan.sampled
+                self.graph_plan.bind(
+                    lambda shape: self.sessions.capture(shape, warmup=shape not in sampled) is not None,
+                    discard=lambda shape: self.graphs.pop((*shape, settings.batch_invariant)))
+                self.done.record()
+                return
             self.sessions = SessionGraphs(self, store, sessions)
 
     def sflat_shape(self, items):

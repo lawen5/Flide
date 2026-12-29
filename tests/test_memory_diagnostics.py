@@ -56,6 +56,16 @@ def test_lightweight_stats_do_not_snapshot_or_mutate(cuda):
                                      "failed_count": 1, "pool_id": [9, 1]}
 
 
+def test_hit_graph_counters_keep_device_diagnostics(cuda):
+    eng = engine()
+    eng.hit_graphs = SimpleNamespace(graphs={3: object()}, replays=5, budget_bytes=128,
+                                     used_bytes=64, peak_capture_bytes=42, budget_skips=1, capture_failures=0)
+    result = diagnostics(eng)
+    assert result["memory"]["available"] and result["memory"]["device"] == "cuda:1"
+    assert result["cuda_graphs"]["hit_graph_used_bytes"] == 64
+    assert result["cuda_graphs"]["hit_graph_budget_skips"] == 1
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_pool_snapshot_filters_device_and_pool(cuda, legacy):
     calls = []

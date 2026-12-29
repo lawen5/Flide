@@ -224,6 +224,7 @@ class GemmaGraphs(FlatGraphs):
         self.window = int(bb.config.sliding_window or 0)
         self.sgraphs: dict[tuple, torch.cuda.CUDAGraph] = {}
         self.sfailed: set[tuple] = set()
+        self.graph_plan = None
         self.sb: dict | None = None
 
         self.flat_max = self.ladder[-1]
@@ -390,7 +391,7 @@ class GemmaGraphs(FlatGraphs):
         failed = (self.ifailed if images else self.bfailed) if blocks else self.failed
         if L in graphs:
             return True
-        if L in failed:
+        if self.capture_locked or L in failed:
             return False
         try:
             self._stage_dummy(L)
@@ -416,6 +417,8 @@ class GemmaGraphs(FlatGraphs):
         self.capture_all(log_fn, max_tokens)
 
     def capture_all(self, log_fn=None, max_tokens: int | None = None) -> None:
+        if self.capture_locked:
+            return
         t0 = time.perf_counter()
         lengths = sorted((x for x in self.ladder if max_tokens is None or x <= max_tokens), reverse=True)
         for i, L in enumerate(lengths, 1):
@@ -608,13 +611,51 @@ class GemmaGraphs(FlatGraphs):
                     self.sb[name + kind] = z(n)
         return self.sb
 
+    def _session_shapes(self, max_tokens):
+        W = max(1, self.window)
+        cold = [s for s in self.ladder if s <= FS_MAX and (max_tokens is None or s <= max_tokens)]
+        live = [s for s in SESSION_LADDER if max_tokens is None or s <= max_tokens]
+        saves = [("fs", size, W * n) for size in reversed(cold)
+                 if size <= 256 or size == cold[-1] or size.bit_count() == 1 for n in reversed(SLOTS)]
+        resumes = [("s", size, context, W * n) for size in reversed(live) for context in reversed(CTX_LADDER)
+                   if size <= 256 or (size == live[-1] and context == CTX_LADDER[-1]) for n in reversed(SLOTS)]
+        # The two kernels have different scratch layouts. Measure the largest
+        # resume and the largest cold save before considering smaller shapes.
+        return resumes[:1] + saves[:1] + sorted(resumes[1:] + saves[1:], key=lambda s: s[1:], reverse=True)
+
+    def warm_sessions(self, max_tokens):
+        from ..graph_plan import GraphPlan
+
+        if self.capture_locked or settings.batch_invariant:
+            return
+        shapes = self._session_shapes(max_tokens)
+        if not shapes:
+            return
+        try:
+            self.store = self.bb.kv_arena(0)
+            self._sbufs()  # The permanent indices are still resident after the samples are dropped.
+        except torch.OutOfMemoryError:
+            if world() > 1:
+                raise
+            self.store = self.sb = None
+            log.warning("not enough memory for Gemma4 session graph buffers, using packed execution")
+            return
+        self.graph_plan = GraphPlan(self.bb.device, shapes)
+        self.graph_plan.profile(self._capture_s)
+
     def set_store(self, store, sessions, capture: bool = True, log_fn=None) -> None:
         """The session cache's store and the cache (whose `reserve` hands out save rows); the session graphs of the
         shapes a request alone takes are captured now when `capture`."""
-        self.store, self.sessions = store, sessions
         self.sgraphs.clear()
         self.sfailed.clear()
+        self.store, self.sessions = store, sessions
         if not capture or store is None:
+            return
+        if self.capture_locked:
+            if self.graph_plan is not None:
+                sampled = self.graph_plan.sampled
+                self.graph_plan.bind(lambda shape: self._capture_s(shape, warmup=shape not in sampled),
+                                     discard=self.sgraphs.pop)
             return
         t0 = time.perf_counter()
         W = max(1, self.window)
@@ -628,6 +669,8 @@ class GemmaGraphs(FlatGraphs):
     def capture_sflat(self, log_fn=None) -> None:
         """Before the session cache is sized: the largest session shapes, captured on a store of one page and dropped,
         so the graph pool holds their work space when the cache takes what is left."""
+        if self.capture_locked:
+            return
         W = max(1, self.window)
         self.store = self.bb.kv_arena(0)
         for s in (("s", SESSION_LADDER[-1], CTX_LADDER[-1], W * SLOTS[-1]), ("fs", FS_MAX, W * SLOTS[-1])):
@@ -669,7 +712,7 @@ class GemmaGraphs(FlatGraphs):
         order) and per request its save points, [(mark, (states, rows))] or []: one replay; None when the round does not
         fit. The rows come from the cache's `reserve` (a save that finds no room is skipped)."""
         shape = self.sflat_shape(reqs)
-        if shape is None:
+        if shape is None or (self.capture_locked and shape not in self.sgraphs):
             return None
         keep = [r[2] for r in reqs]
         saves = []
@@ -692,7 +735,7 @@ class GemmaGraphs(FlatGraphs):
         return self.out[:n].clone(), snaps
 
     @torch.inference_mode()
-    def _capture_s(self, shape) -> bool:
+    def _capture_s(self, shape, *, warmup=True) -> bool:
         if shape in self.sgraphs:
             return True
         if shape in self.sfailed or self.store is None:
@@ -703,7 +746,8 @@ class GemmaGraphs(FlatGraphs):
         try:
             self._stage_dummy(shape[1])
             self._stage_sdummy(shape)
-            body()
+            if warmup:
+                body()
             torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
             with capturing(g, self.pool, capture_mode()):

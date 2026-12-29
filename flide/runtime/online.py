@@ -148,7 +148,8 @@ class Batcher:
         self._count = threading.Lock()
         self.max_round_tokens = max_round_tokens or engine.budget
         graphs = getattr(engine.backbone, "request_graphs", lambda: None)()
-        if graphs is not None and hasattr(graphs, "capture_flat"):
+        locked = getattr(graphs, "capture_locked", False)
+        if not locked and graphs is not None and hasattr(graphs, "capture_flat"):
             graphs.capture_flat()
             # a round is at most one flat replay: under load the next round is queued while this one runs, so small
             # rounds keep requests in arrival order instead of waiting behind several replays
@@ -174,7 +175,8 @@ class Batcher:
         self.reordered = self.starvation_protected = 0
         self.reservation_failures = self.runtime_capacity_errors = self.runtime_failures = 0
         self.memory_wait_s = 0.0
-        self._capture_more(graphs)
+        if not locked:
+            self._capture_more(graphs)
         self._thread = threading.Thread(target=self._loop, name="flide-gpu", daemon=True)
         self._thread.start()
 

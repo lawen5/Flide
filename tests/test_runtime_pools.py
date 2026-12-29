@@ -151,7 +151,7 @@ def _tiny_checkpoint(tmp_path, kind, monkeypatch):
 def test_grouped_long_cold_forward_and_repeated_session_graph_merges(tmp_path, monkeypatch):
     _tiny_checkpoint(tmp_path, "qwen2", monkeypatch)
     eng = Engine(str(tmp_path), device="cuda:0", dtype="float32", budget=128, max_request_tokens=2048,
-                 capture=False, backbone_options={"cuda_graphs": True},
+                 capture=2048, backbone_options={"cuda_graphs": True},
                  experimental_prefix_tree=True, session_cache_gb=0.03125)
     assert eng.pool_profile["sample_tokens"] == eng.pool_profile["max_forward_tokens"] == 2048
     long = Plan([1] * 2047, [[2]], (Read(None),))
@@ -183,7 +183,7 @@ def test_grouped_long_cold_forward_and_repeated_session_graph_merges(tmp_path, m
 @pytest.mark.parametrize("reuse", [False, True])
 def test_attention_pool(tmp_path, kind, reuse, monkeypatch):
     _tiny_checkpoint(tmp_path, kind, monkeypatch)
-    eng = Engine(str(tmp_path), device="cuda:0", dtype="float32", budget=256, capture=False,
+    eng = Engine(str(tmp_path), device="cuda:0", dtype="float32", budget=256, capture=256 if reuse else False,
                  backbone_options={"cuda_graphs": True},
                  experimental_prefix_tree=reuse, session_cache_gb=0.015625, session_min_tokens=64)
     pool = eng.runtime_pool

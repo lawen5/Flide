@@ -93,18 +93,25 @@ class SessionGraphs:
         return g.backbone.decode(hidden, pos, (job, branch, pos), ranges, groups, {FINAL: reads}, ctx)[FINAL]
 
     @torch.inference_mode()
+    def capture(self, shape, *, warmup=True):
+        key = (*shape, settings.batch_invariant)
+        return self.graphs._record(key, lambda: self._stage_dummy(*shape), lambda: self._body(*shape), warmup=warmup)
+
+    @torch.inference_mode()
     def run(self, items):
         shape = self.shape(items)
         if shape is None:
             return None
         g = self.graphs
+        key = (*shape, settings.batch_invariant)
+        if g.capture_locked and key not in g.graphs:
+            return None
         with g.lock, torch.cuda.device(g.device):
             torch.cuda.current_stream().wait_event(g.done)
             saves = []
             submitted = False
             try:
-                key = (*shape, settings.batch_invariant)
-                captured = g._record(key, lambda: self._stage_dummy(*shape), lambda: self._body(*shape))
+                captured = g.graphs.get(key) if g.capture_locked else self.capture(shape)
                 if captured is None:
                     return None
                 keep = [item[2] for item in items]

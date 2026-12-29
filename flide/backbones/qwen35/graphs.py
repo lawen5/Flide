@@ -832,6 +832,12 @@ class RequestGraphs(FlatGraphs):
     def capture(self, shape) -> bool:
         if shape in self.graphs:
             return True
+        if self.capture_locked:
+            return False
+        return self._record(shape)
+
+    @torch.inference_mode()
+    def _record(self, shape, *, rebind=False):
         if shape in self.failed:
             return False
         if shape[0] in ("tree", "mtree"):
@@ -869,8 +875,8 @@ class RequestGraphs(FlatGraphs):
 
     def capture_all(self, log_fn=None, max_tokens: int | None = None) -> None:
         """Capture every shape up to `max_tokens` (all when None), largest first so the shared pool is sized
-        once. Shapes left out are captured on first use."""
-        if self.bb.midloop is not None:   # midloop: the flat graphs only
+        once. Unmanaged graphs can capture missing shapes on first use."""
+        if self.capture_locked or self.bb.midloop is not None:   # midloop: the flat graphs only
             return
         t0 = time.perf_counter()
         size = lambda s: s[1] * s[2] if s[0] == "branch" else s[1]
@@ -883,6 +889,8 @@ class RequestGraphs(FlatGraphs):
 
     def capture_flat(self, log_fn=None, max_tokens: int | None = None) -> None:
         """Capture the flat graphs up to `max_tokens` (all when None)."""
+        if self.capture_locked:
+            return
         t0 = time.perf_counter()
         shapes = [s for s in self.flat_shapes() if max_tokens is None or s[1] <= max_tokens]
         for i, s in enumerate(sorted(shapes, key=lambda s: -s[1]), 1):
@@ -893,6 +901,8 @@ class RequestGraphs(FlatGraphs):
     def capture_whole(self, log_fn=None, max_tokens: int | None = None) -> None:
         """Capture the whole-stream flat graphs (a request read at every position or past the flat graphs' read
         slots) that requests of up to `max_tokens` tokens run in (all when None)."""
+        if self.capture_locked:
+            return
         t0 = time.perf_counter()
         top = None if max_tokens is None else self.flat_rung(1, max_tokens, 0, -(-max_tokens // CHUNK), 0)
         shapes = [("flatw", T) for T in FLAT_LADDER if top is None or T <= top]
