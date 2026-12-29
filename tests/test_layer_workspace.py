@@ -370,6 +370,46 @@ def test_quantized_projection_workspace(kind, monkeypatch):
         torch.testing.assert_close(out, weight(x), rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("kind", ["int8", "fp8", "fp8_invariant", "fp8_block"])
+def test_quantized_ffn_graph_replay(kind, monkeypatch):
+    """FFN outputs survive scratch reuse with PyTorch managing the quantized activations."""
+    from flide import settings
+    from flide.backbones.qwen35.ops import ffn
+    from flide.kernels import fp8, fp8_block, int8
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not (int8 if kind == "int8" else fp8).supported(device):
+        pytest.skip("requires supported quantized products")
+    monkeypatch.setattr(settings, "batch_invariant", kind == "fp8_invariant")
+    n = 256
+
+    def weight(rows):
+        w = torch.randn(rows, n, device=device, dtype=torch.bfloat16)
+        if kind == "fp8_block":
+            return fp8_block.Fp8BlockWeight(w.to(fp8.FP8), torch.ones(rows // 128, 2, device=device), None, w.dtype)
+        return (int8.Int8Weight if kind == "int8" else fp8.Fp8Weight).from_weight(w)
+
+    weights = dict(inter=n, gate_up=weight(2 * n), down=weight(n))
+    ws = LayerWorkspace(device, 3 * n * 2 * 257 + 4096)
+    ws.lock_capacity()
+    for count in (1, 37, 257):
+        x = torch.randn(count, n, device=device, dtype=torch.bfloat16)
+        ws.offset = 0
+        y = ffn(weights, x, ws)
+        ws.storage.zero_()
+        torch.testing.assert_close(y, ffn(weights, x), rtol=0, atol=0)
+    graph = torch.cuda.CUDAGraph()
+    ws.offset = 0
+    with torch.cuda.graph(graph):
+        output = ffn(weights, x, ws)
+    for _ in range(2):
+        ws.storage.fill_(93)
+        x.normal_()
+        graph.replay()
+        torch.testing.assert_close(output, ffn(weights, x), rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not os.getenv("FLIDE_TEST_KNOWLINE") or not torch.cuda.is_available(),
                     reason="requires CUDA and KnowLine weights")
 def test_residual_ownership_and_intermediate_reads(monkeypatch):
