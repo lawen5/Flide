@@ -472,7 +472,7 @@ class BlockIO:
         if self.intermediate:
             self.state_mapping[:, -1].zero_()
 
-    def packed(self, b, workspace=None):
+    def packed(self, b, workspace=None, *, defer_slots=False):
         """Pack page offsets and live spans. Only external KV needs staging."""
         self.block_table = self.slot_mapping = None
         self.external = []
@@ -519,7 +519,9 @@ class BlockIO:
                 count = (mark.position + self.pool.rows - 1) // self.pool.rows
                 sections.append((mark.blocks, begin, begin + count))
                 base += count
-        self._writes(writes, workspace, header, sections, offsets, base)
+        if getattr(b, "jobs", None) and b.jobs[0].option_groups:
+            self.option_pages = header[::width]
+        return self._writes(writes, workspace, header, sections, offsets, base, defer_slots=defer_slots)
 
     def stage_external(self, layer, k, v, scratch):
         """Keep branch offsets unchanged. Pooled history stays in the page table."""
@@ -568,7 +570,7 @@ class BlockIO:
             writes.append((self.marks[nid, pos][0], source, parts))
         self._writes(writes, workspace, [], sections, {}, count)
 
-    def _writes(self, writes, workspace, header, sections, offsets, base):
+    def _writes(self, writes, workspace, header, sections, offsets, base, *, defer_slots=False):
         """One compact record per live span. The longest save reuses its read table."""
         page = self.pool.rows
         runs = []
@@ -615,6 +617,15 @@ class BlockIO:
             return
         if max(size, base) > 2**31 - 1:
             raise ValueError("KV write offsets exceed int32")
+        if defer_slots:
+            # Option graphs generate their own destinations from the same
+            # table. Keep the spans for eager execution if replay declines.
+            return size, runs, workspace
+        self.prepare_slots(size, runs, workspace)
+
+    def prepare_slots(self, size, runs, workspace):
+        self._check_active()
+        page = self.pool.rows
         descriptors = self._tensor(np.asarray(runs, dtype=np.int32), workspace) if len(runs) > 1 else None
         self.first_row = runs[0][1]
         self.source_runs = (None if all(src == self.first_row + out for out, src, _, _ in runs)

@@ -436,9 +436,23 @@ def gates(p, nv: int, scratch=torch):
     return a, beta
 
 
+@triton.jit
+def _tree_xo(q, k, v, A, beta, g, o, h0, parents, ht, cu, bounds, scale, table, stride,
+             H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+             BT: tl.constexpr, BV: tl.constexpr, POOL=None, WRITE_IDS=None, WRITE_STRIDE=0):
+    """Run just the active nodes of a captured level, keeping absolute parent IDs."""
+    begin = tl.load(bounds)
+    end = tl.load(bounds + 1)
+    for task in range(tl.program_id(0), (end - begin) * HV, tl.num_programs(0)):
+        _slot_x(q, k, v, A, beta, g, o, h0, parents, ht, cu, begin + task // HV, task % HV,
+                tl.program_id(1), scale, H, HV, K, V, BT, BV, h0 is not None, ht is not None,
+                V, 1, None, None, None, None, False, POOL=POOL, WRITE_IDS=WRITE_IDS,
+                INDEXED=True, READ_MAP=table, READ_STRIDE=stride, WRITE_MAP=table, WRITE_STRIDE=WRITE_STRIDE)
+
+
 def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=None, resume_idx=None,
          chunk_size: int = 64, split: bool = False, *, checkpoint=None, indexed=False, table=None,
-         forward_empty=False, direct_branches=False, scratch=torch):
+         forward_empty=False, direct_branches=False, level_bounds=None, scratch=torch):
     """Gated DeltaNet over a flat stream: (output [1, T, HV, V], final states [sum(levels), HV, K, V] float32 of the
     prefix slots, level by level). q, k [1, T, H, K] L2-normalized per head; v [1, T, HV, V]; a [1, T, HV] the raw gate
     input, beta [1, T, HV] through its sigmoid (`conv(..., l2norm_heads=...)`, `gates`); cu [S + 1] over all slots
@@ -447,6 +461,8 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
     the returned states) it starts from; level 1 starts from resume[resume_idx[i]] when given, else from zero.
     `checkpoint`: optional (FP32/BF16 state pool, destination IDs) for prefix levels. A negative ID
     skips the store. With `indexed`, a negative first-level resume ID starts at zero.
+    `level_bounds`: captured read-only option trees use compact slot IDs. The tensor holds starts
+    for roots, instructions and leaves, followed by the end. h0_idx includes root resume IDs.
     `forward_empty`: propagate dense resume states through zero-token prefix slots on exact hits.
     `direct_branches`: exact hits have no prefix slot. Branch IDs >= 0 read resume rows,
     negative IDs read ht[-1 - id]. With no live prefix levels, ht is None.
@@ -464,9 +480,20 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
         raise ValueError("direct GDN branches need resume states")
     ht = scratch.empty(sum(levels), HV, K, V, device=k.device, dtype=torch.float32) if levels else None
     P0 = levels[0] if levels else 0
-    pooled = checkpoint is not None or indexed or forward_empty or direct_branches
+    pooled = checkpoint is not None or indexed or forward_empty or direct_branches or level_bounds is not None
     if pooled and (split or K > 128):
         raise ValueError("indexed GDN requires unsplit recurrence and key head dim <= 128")
+    if level_bounds is not None:
+        # The launch grid stays fixed. Only roots and instructions write HT.
+        cfg = _config_o(HV)
+        grid = (gpu.sms(k.device), triton.cdiv(V, cfg["BV"]))
+        for level, initial, final in ((0, resume, ht), (1, ht, ht), (2, ht, None)):
+            pool, writes = checkpoint if level == 0 and checkpoint is not None else (None, None)
+            _tree_xo[grid](q, k, v, A, beta, g, o, initial, h0_idx, final, cu, level_bounds[level:],
+                           K ** -0.5, table if level == 0 else None,
+                           initial.stride(0) if initial is not None else 0, q.shape[2], HV, K, V, chunk_size,
+                           POOL=pool, WRITE_IDS=writes, WRITE_STRIDE=pool.stride(0) if pool is not None else 0, **cfg)
+        return o, ht
     sm90 = None if split or pooled else _gluon()   # (a stream shorter than LONG_SLOT has no slot it would take)
     sm90 = sm90 if sm90 is not None and T >= LONG_SLOT and sm90.usable(q, k, v, A, chunk_size) else None
     if split:   # per slot, the row of its first chunk among the chunk states

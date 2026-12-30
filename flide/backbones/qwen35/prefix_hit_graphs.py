@@ -1,4 +1,4 @@
-"""Startup-only CUDA graphs for single-branch text hits on a paged prefix."""
+"""Startup planning for CUDA graphs bound to a pooled Qwen workspace."""
 import logging
 
 import torch
@@ -19,7 +19,9 @@ _LENGTHS = (128, 64, 32, 16, 8, 4, 2, 1)
 _HISTORY = 3  # Three convolution predecessors make the GDN layout independent of prefix length.
 
 
-class PrefixHitGraphs:
+class PooledGraphs:
+    """Probe representative shapes, then capture against the final workspace only once."""
+
     def __init__(self):
         self.graphs = {}
         self.replays = self.capture_failures = self.budget_skips = 0
@@ -30,6 +32,9 @@ class PrefixHitGraphs:
         self.graphs.clear()
         self._pool = None
 
+    def _shapes(self, lengths):
+        return lengths
+
     @torch.inference_mode()
     def profile(self, bb, spec, max_tokens, *, model_limit=None, request_limit=None):
         """Probe with a single read-only block. Never retain the temporary addresses."""
@@ -38,21 +43,21 @@ class PrefixHitGraphs:
         from ...runtime.memory.workspace import LayerWorkspace, layer_bytes
 
         if self.graph_plan is not None:
-            raise RuntimeError("hit graph shapes already planned")
+            raise RuntimeError("pooled graph shapes already planned")
         for limit in (model_limit, request_limit):
             if limit:
-                max_tokens = min(max_tokens, limit - _HISTORY)
-        shapes = [n for n in _LENGTHS if n <= max_tokens]
-        self.graph_plan = GraphPlan(bb.device, shapes, retain=False)
+                max_tokens = min(max_tokens, limit - self.history)
+        lengths = [n for n in self.lengths if n <= max_tokens]
+        self.graph_plan = GraphPlan(bb.device, self._shapes(lengths), retain=False)
         previous = getattr(bb, "layer_workspace", None)
         try:
-            if shapes:
+            if lengths:
                 budget = BlockPool.plan(spec, spec.block_layout()[0], None)
                 probe = BlockPool(spec, HybridMemoryManager(budget, device=bb.device), None)
                 probe.storage.zero_()
-                size = layer_bytes(spec.workspace, shapes[0], 1) + 16
+                size = layer_bytes(spec.workspace, lengths[0], self.slots) + 16
                 bb.layer_workspace = LayerWorkspace(bb.device, size, probe, spec.workspace, packed_inputs=True,
-                                                    input_tokens=shapes[0], index_bytes=16)
+                                                    input_tokens=lengths[0], index_bytes=16)
             self.graph_plan.profile(lambda n: self._record(bb, n))
         except torch.OutOfMemoryError:
             # Optional graphs must never prevent the mandatory workspace from fitting.
@@ -70,13 +75,21 @@ class PrefixHitGraphs:
         plan.bind(lambda n: self._record(bb, n), discard=self.graphs.pop)
         self.peak_capture_bytes = plan.peak_capture_bytes
         if plan.used_bytes > self.budget_bytes:
-            log.warning("Prefix hit graphs grew to %d bytes during startup, budget %d. Using eager execution.",
+            log.warning("Pooled graphs grew to %d bytes during startup, budget %d. Using eager execution.",
                         plan.used_bytes, self.budget_bytes)
             plan.skipped += len(self.graphs)
             self._clear()
         else:
             self.used_bytes = plan.used_bytes
         self.budget_skips = plan.skipped
+
+
+class PrefixHitGraphs(PooledGraphs):
+    """Exact-size single-branch text hits on a paged prefix."""
+
+    lengths = _LENGTHS
+    history = _HISTORY
+    slots = 1
 
     def _record(self, bb, length):
         ws = bb.layer_workspace

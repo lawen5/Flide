@@ -1149,6 +1149,76 @@ def test_runtime_pool_chunk_pressure_and_failed_suffix_release(monkeypatch):
     mgr.check_invariants()
 
 
+def test_option_state_reuse_and_extension():
+    """Use real packed scheduling, pool leases and publication with a CPU attention oracle."""
+    pytest.importorskip("triton")
+    from flide.backbones.qwen35.options import Qwen35Options
+    from flide.kernels.attention_tree import attention_tree_ref
+    from flide.runtime.engine import Engine, Plan, Read
+    from flide.runtime.memory.workspace import LayerWorkspace
+
+    pool, cache, mgr = make_unified_pool(32)
+    engine = Engine.__new__(Engine)
+    engine.runtime_pool = engine.state_pool = pool
+    engine.memory_manager, engine.sessions = mgr, cache
+    engine.experimental_prefix_tree = True
+    engine._slots = engine.hit_graphs = None
+    engine.prefill_chunk, engine.budget = 0, 256
+    ws = LayerWorkspace(pool.device, 65536, pool, ((96, 32, 8),), packed_inputs=True,
+                        input_tokens=256, index_bytes=4096)
+    log = []
+
+    def run_layers(h, cos, sin, tree, lay, rows, ranges, pages, items, chains, saved, state_io, *args):
+        assert not lay["use_gdn_tree_fallback"]
+        assert torch.equal(ranges, torch.from_numpy(tree.key_ranges))
+        log.append((tree.packed_tokens, [pos for _, _, pos in items], list(chains)))
+        ids = h.float().view(-1, 1, 1).expand(-1, 1, 4)
+        k, v = pool.kv[2]
+        if state_io.slot_mapping is not None:
+            for start, dest in enumerate(state_io.slot_mapping.tolist()):
+                page, offset = divmod(dest, pool.rows)
+                src = state_io.first_row + start
+                k[page, offset] = v[page, offset] = ids[src]
+        if items:
+            assert lay["first"][0] == 0
+            assert lay["src"][0, 0] == tree.packed_tokens + 3
+        result = attention_tree_ref(ids * 0, ids, ids, ranges,
+                                    k_pool=k.float() if items else None, v_pool=v.float() if items else None,
+                                    page_table=pages, page_size=pool.rows)
+        return result[rows, 0]
+
+    lm = SimpleNamespace(embed_tokens=lambda ids: ids, rotary_emb=lambda h, pos: (pos, pos))
+    bb = SimpleNamespace(device=pool.device, option_attention=True, layer_workspace=ws, lm=lm,
+                         _gdn_tree_layout=Qwen35Options._gdn_tree_layout, _tree_layers=run_layers,
+                         _tree_maps=Qwen35Options._tree_maps)
+    # A missing capture must still build eager slots after preparing the page table.
+    from flide.backbones.qwen35.option_graphs import OptionGraphs
+    bb.option_graphs = OptionGraphs(paged=True)
+    bb.forward_tree = lambda *args, **kw: Qwen35Options.forward_tree(bb, *args, **kw)
+    bb.forward = lambda batch, **kw: Qwen35Options.forward(bb, batch)
+    engine.backbone = bb
+    prefix = [1] * 19
+
+    def run(state, query):
+        p = Plan(state, [[query, 6, 7, 8]], (Read(None, positions=(-1, -3, -2)),),
+                 attention="causal_options", segments=(((1, 1, 1),),))
+        assert engine.admit_round([p]) == 1
+        result, _ = engine.run_plans([p])
+        mean = result[0][0][0][0][0]
+        assert mean == pytest.approx((sum(state) + query + 21) / (len(state) + 4))
+        mgr.check_invariants()
+
+    run(prefix, 5)
+    run(prefix, 9)
+    run(prefix + [2] * 5, 4)
+    run(prefix, 3)
+    assert log == [(23, [], [0]), (4, [19], []), (9, [19], [0]), (4, [19], [])]
+    assert pool.stats()["cached_entries"] == 2
+    cache.clear()
+    mgr.check_invariants()
+    assert pool.stats()["free_blocks"] == pool.blocks
+
+
 def _admission_engine():
     from flide.runtime.memory.workspace import LayerWorkspace
     from flide.runtime.engine import Engine

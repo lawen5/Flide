@@ -41,7 +41,7 @@ from ..formats.base import Read
 from ..ranges import runs
 
 if TYPE_CHECKING:
-    import torch
+    from ..runtime.option_tree import OptionLayout
 
 
 @dataclass
@@ -64,6 +64,7 @@ class Job:
     segments: tuple[int, ...] = ()  # the prefix as a state then questions (Plan.attention "set"): their ends
     media: Any = None              # per branch None or (spans, value), as Plan.branch_media
     prefix_media: Any = None       # None or (spans, value) at prefix positions, all at or after `start`
+    option_groups: tuple = ()     # causal_options lengths, one group per suffix
 
     @property
     def tokens(self) -> int:
@@ -81,6 +82,53 @@ class ReadGroup:
     start: int                                    # rows [start, end) of the layer's gathered rows
     end: int
     owners: list[tuple[int, int, int]] = field(default_factory=list)   # (branch in batch, read index, rows)
+
+
+@dataclass
+class OptionBatch:
+    """Option forwards use node metadata in place of the ordinary per-token columns."""
+
+    jobs: list[Job]
+    groups: list[ReadGroup]
+    layout: OptionLayout
+    ctx: dict | None
+    resumes: list
+    marks: dict
+    cache: dict = field(default_factory=dict)
+    saved: dict = field(default_factory=dict)
+
+    @property
+    def n_tokens(self):
+        return self.layout.packed_tokens
+
+
+def _pack_options(jobs, marks):
+    from ..runtime.option_tree import option_layout
+
+    group = None
+    resumes, segments = [], []
+    cursor = branch = 0
+    for j, job in enumerate(jobs):
+        if not job.option_groups or job.media or job.vision or job.prefix_media:
+            raise ValueError("causal_options requires a dedicated text batch")
+        if job.start:
+            resumes.append((j, job.resume, job.start))
+        segments.append([(job.start, len(job.prefix), cursor)])
+        cursor += len(job.prefix) - job.start
+        for reads in job.reads:
+            if len(reads) != 1 or reads[0].layer is not None:
+                raise ValueError("causal_options requires one final read per group")
+            read = reads[0]
+            if group is None:
+                group = ReadGroup(read.layer, read.head, 0, 0)
+            if read.head != group.head or not read.positions:
+                raise ValueError("causal_options requires one final head and nonempty reads")
+            group.owners.append((branch, 0, len(read.positions)))
+            group.end += len(read.positions)
+            branch += 1
+    layout = option_layout(jobs)
+    ctx = {"segments": segments} if marks or resumes else None
+    return OptionBatch(list(jobs), [group], layout, ctx, resumes, marks)
 
 
 @dataclass
@@ -137,7 +185,7 @@ def context_kv(buffer, rows, k, v):
     return buffer[:2 * rows * width].view(2, rows, *k.shape[1:]).unbind()
 
 
-def pack(jobs: Sequence[Job], device, *, indexed_context=False, input_buffer=None) -> PackedBatch:
+def pack(jobs: Sequence[Job], device, *, indexed_context=False, input_buffer=None) -> PackedBatch | OptionBatch:
     """`jobs` as one stream on `device`, in the order the module docstring shows. ValueError for a job it cannot
     pack: an empty prefix or branch, a resume outside the prefix, a session with images or with block attention, set
     segments that do not rise to the end of the prefix, branch media outside its branch, or prefix media outside the
@@ -167,6 +215,8 @@ def pack(jobs: Sequence[Job], device, *, indexed_context=False, input_buffer=Non
         if ends:
             marks[j] = tuple(ends)
         bounds.append([job.start, *ends] if ends and ends[-1] == P else [job.start, *ends, P])
+    if jobs and jobs[0].option_groups:
+        return _pack_options(jobs, marks)
     split = bool(marks) or any(b[0] > 0 for b in bounds)
     ctx_start, at = [], 0
     for job in jobs:

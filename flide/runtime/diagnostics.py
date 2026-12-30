@@ -27,12 +27,15 @@ def diagnostics(engine, *, memory_details: bool = False) -> dict:
     name = str(backbone.device)
     memory = {"device": name, "sampled_at": time.time(), "available": False}
     result = {"memory": memory, "cuda_graphs": graph_stats}
-    hits = getattr(engine, "hit_graphs", None)
-    if hits is not None:
-        graph_stats.update(hit_graphs=len(hits.graphs), hit_replays=hits.replays)
+    for kind in ("hit", "option"):
+        runner = getattr(engine, kind + "_graphs", None)
+        if runner is None:
+            continue
+        graph_stats[kind + "_graphs"] = len(runner.graphs)
+        graph_stats[kind + "_replays"] = runner.replays
         for field in ("budget_bytes", "used_bytes", "peak_capture_bytes", "budget_skips", "capture_failures"):
-            if hasattr(hits, field):
-                graph_stats["hit_graph_" + field] = getattr(hits, field)
+            if hasattr(runner, field):
+                graph_stats[kind + "_graph_" + field] = getattr(runner, field)
     workspace = getattr(backbone, "layer_workspace", None)
     if workspace is not None:
         memory["layer_workspace"] = workspace.stats()

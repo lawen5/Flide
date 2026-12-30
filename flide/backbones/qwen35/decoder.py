@@ -282,6 +282,12 @@ class Qwen35(Backbone):
 
             check_checkpoint_quantization(model_dir)
         config = transformers.AutoConfig.from_pretrained(model_dir, local_files_only=True)
+        if options.pop("causal_options", False):
+            if cls is not Qwen35 or config.model_type not in ("qwen3_5", "qwen3_5_text"):
+                raise ValueError("causal_options requires dense Qwen3.5")
+            from .options import Qwen35Options
+
+            cls = Qwen35Options
         quant_config = getattr(config, "quantization_config", None) or {}
         checkpoint_fp8 = quant_config.get("quant_method") == "fp8"
         if checkpoint_fp8 and quantize in ("fp4", "nvfp4"):
@@ -1359,7 +1365,7 @@ class Qwen35(Backbone):
                     resume=S0, resume_idx=lay["first"],
                     checkpoint=checkpoint, indexed=io is not None and io.indexed,
                     scratch=scratch, table=io.state_table(i) if io is not None else None,
-                    direct_branches=lay.get("direct_branches", False),
+                    direct_branches=lay.get("direct_branches", False), level_bounds=lay.get("level_bounds"),
                 )
         if profile and ht is not None:
             profile.peak("gdn_states", ht)
@@ -1633,7 +1639,7 @@ class Qwen35(Backbone):
                     profile.snapshot(kv=(K_s, V_s))
 
         k_pool = v_pool = pt = None
-        if shared_io is not None and plan.has_cached_span0 and resume_items:
+        if shared_io is not None and plan.has_cached_span0:
             k_pool, v_pool = shared_io.pool.kv[i]
             pt = shared_io.block_table
         elif plan.has_cached_span0 and resume_items:
@@ -1757,9 +1763,20 @@ class Qwen35(Backbone):
         saved_out: dict[int, dict] = {}
         if state_io is not None:
             state_io.bind(lay, saved_out, tree=True)
-            state_io.tree(plan, resume_items, save_chains, maps)
-            key_ranges_dev, page_table_dev = state_io.tree_ranges, state_io.block_table
+            key_ranges_dev, page_table_dev = self._tree_maps(plan, state_io, resume_items, save_chains, maps)
 
+        out = self._tree_layers(h, cos, sin, plan, lay, read_rows, key_ranges_dev, page_table_dev,
+                                resume_items, save_chains, saved_out, state_io, inputs_embeds, arena)
+        return out, saved_out
+
+    @staticmethod
+    def _tree_maps(plan, state_io, resume_items, save_chains, maps):
+        state_io.tree(plan, resume_items, save_chains, maps)
+        return state_io.tree_ranges, state_io.block_table
+
+    def _tree_layers(self, h, cos, sin, plan, lay, read_rows, key_ranges_dev, page_table_dev,
+                     resume_items, save_chains, saved_out, state_io, inputs_embeds=None, arena=None):
+        """Shared eager and captured tree computation. All per-request indices are tensor inputs."""
         def mix(layer, w, x, i, rows):
             if self.layer_types[i] == "linear_attention":
                 return self._gated_delta(layer.linear_attn, w, x, lay, resume_items, saved_out, i, tree=True)
@@ -1769,4 +1786,4 @@ class Qwen35(Backbone):
             )
 
         out = self._forward_layers(h, self.num_layers, {FINAL: read_rows}, inputs_embeds, mix, tree=True)
-        return out[FINAL], saved_out
+        return out[FINAL]

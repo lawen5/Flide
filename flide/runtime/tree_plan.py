@@ -124,7 +124,7 @@ class TreePlan:
     key_ranges: np.ndarray             # [2 * max_depth, T] int32 causal spans per token (default [6, T] for D<=3)
     page_table: np.ndarray             # [N_cached_pages] int32 concatenated physical pages for Span 0
     has_cached_span0: bool             # True when Span 0 indexes K_pool/V_pool via `page_table`
-    nodes: list[TreeNode]
+    nodes: Sequence[TreeNode]
     levels: list[TreeLevel]
     branch_node_ids: list[list[int]]   # branch_node_ids[req_idx][branch_idx] -> leaf TreeNode.node_id
     branch_read_pos: list[list[int]]   # stream index of the last token of each branch

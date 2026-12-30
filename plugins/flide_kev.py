@@ -21,6 +21,10 @@ between <|vision_start|> and <|vision_end|> ahead of it, through the checkpoint'
 budget of 512 x 512 pixels as the release sizes them (each at least 128 x 128), and special tokens left in the text
 get the brackets ‹ and ［.
 
+Zev forks each question after the state and each option after its instruction. The final decision
+reads the group with full attention and an independent recurrent history. Its multi-head pointer
+combines per-head dot products with a residual MLP. See flide.runtime.option_tree.
+
 Drex is Kev's readout on merged weights, read through Nace's fork of Kev's code: the checkpoint's own tokenizer, states
 and rows of up to 16,384 tokens each (`context` raises both, to at most 131,072, as KEV_CONTEXT does), refused past
 them, and a score's confidence 1 - E|level - mode| / (L - 1). Its head.pt carries `state_bidir`, which Kev's does not;
@@ -75,7 +79,7 @@ def _saved_tokenizer(model_dir: str):
     return cls.from_pretrained(model_dir, local_files_only=True)
 
 
-def render(v: Any, indent: int = 0) -> str:
+def render(v: Any, indent: int = 0, *, keep_empty=False) -> str:
     """A request value as the releases flatten it: objects as "key: value" lines, arrays as "- item" lines, nested
     values indented two spaces a level, None as nothing."""
     pad = "  " * indent
@@ -83,25 +87,29 @@ def render(v: Any, indent: int = 0) -> str:
         return ""
     if isinstance(v, (str, int, float, bool)):
         return str(v)
+    if keep_empty and not v:
+        return pad + json.dumps(v)
     if isinstance(v, list):
-        return "\n".join(f"{pad}- {render(x, indent + 1).lstrip()}" for x in v)
-    return "\n".join(f"{pad}{k}:\n{render(x, indent + 1)}" if isinstance(x, (dict, list)) else f"{pad}{k}: {render(x)}"
+        return "\n".join(f"{pad}- {render(x, indent + 1, keep_empty=keep_empty).lstrip()}" for x in v)
+    return "\n".join(f"{pad}{k}:\n{render(x, indent + 1, keep_empty=keep_empty)}"
+                     if isinstance(x, (dict, list)) else f"{pad}{k}: {render(x)}"
                      for k, x in v.items())
 
 
-def option_text(name: str, desc: Any) -> str:
+def option_text(name: str, desc: Any, *, keep_empty=False) -> str:
     """An option between its delimiters: its name, then ": " and its description when it has one."""
-    return name if desc is None or desc == "" else f"{name}: {render(desc)}"
+    return name if desc is None or desc == "" else f"{name}: {render(desc, keep_empty=keep_empty)}"
 
 
-def _options(q) -> tuple[str, list[str]]:
+def _options(q, *, keep_empty=False) -> tuple[str, list[str]]:
     """A question's kind and the text of each of its options in order (a noul is the options "no" then "yes")."""
     if isinstance(q, NoulQuestion):
         c = q.criteria
-        return "noul", [option_text("no", None if c is None else c.false), option_text("yes", None if c is None else c.true)]
+        return "noul", [option_text("no", None if c is None else c.false, keep_empty=keep_empty),
+                        option_text("yes", None if c is None else c.true, keep_empty=keep_empty)]
     if isinstance(q, ChoiceQuestion):
-        return "choice", [option_text(k, v) for k, v in q.criteria.items()]
-    return "score", [render(x) for x in q.criteria]
+        return "choice", [option_text(k, v, keep_empty=keep_empty) for k, v in q.criteria.items()]
+    return "score", [render(x, keep_empty=keep_empty) for x in q.criteria]
 
 
 @register("kev")
@@ -220,11 +228,15 @@ class Kev(Format):
             z = z + (torch.nn.functional.gelu((k * q) @ w1.T + b1) @ w2.T + b2).squeeze(-1)
         return z if self.temperature == 1.0 else z / self.temperature
 
+    def _question_logits(self, request, plan, outputs):
+        for (name, kind, _), branch in zip(plan.data, outputs, strict=True):
+            yield name, kind, self.logits(branch[0])
+
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
         """Each question's softmax over its option logits, as a noul, choice or score answer."""
         answers = {}
-        for (name, kind, n), branch in zip(plan.data, outputs):
-            probs = torch.softmax(self.logits(branch[0]), -1).tolist()
+        for name, kind, logits in self._question_logits(request, plan, outputs):
+            probs = torch.softmax(logits, -1).tolist()
             q = request.questions[name]
             if kind == "noul":
                 answers[name] = make_noul(probs[1])
@@ -312,7 +324,14 @@ class JevAny(Kev):
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
         """A head.pt whose decision_mode is "pointer"."""
         meta = _meta(model_dir)
-        return meta is not None and meta.get("decision_mode") == "pointer"
+        return (meta is not None and meta.get("decision_mode") == "pointer"
+                and meta.get("attention_mode") != "causal_options")
+
+    def __init__(self, model_dir, tokenizer=None, temperature=None):
+        super().__init__(model_dir, tokenizer, temperature)
+        if type(self) is JevAny and (self.meta.get("attention_mode") == "causal_options"
+                                     or self.meta.get("pointer_heads", 1) > 1):
+            raise ValueError("this checkpoint needs isolated options and a multi-head pointer, use format zev")
 
     @staticmethod
     def _alphabet(tok) -> list[str]:
@@ -386,5 +405,167 @@ class JevAny(Kev):
                   "mm_token_type_ids": (out["input_ids"][:, :start] == p.image_token_id).long()}
         reads = [(Read(READ, positions=(-1, *(e - len(ids) for e in ends))),)]
         return Plan(ids[:start], [ids[start:]], reads, [(name, kind, len(texts))], vision=vision)
+
+
+def _pointer_scores(matches, heads, layers, temperature):
+    from torch.nn import functional as F
+    from flide import settings
+
+    def linear(x, layer):
+        if x.is_cuda and settings.batch_invariant:
+            from flide.kernels.invariant import mm
+            return mm(x, layer[0]) + layer[1]
+        return F.linear(x, *layer)
+
+    width = matches.shape[-1] // heads
+    scores = matches.unflatten(-1, (heads, width)).sum(-1) / math.sqrt(width)
+    first, second, out = layers
+    h = F.gelu(linear(torch.cat((matches, scores), -1), first))
+    residual = linear(h + F.gelu(linear(h, second)), out).squeeze(-1)
+    return (scores.sum(-1) / math.sqrt(heads) + residual) / temperature
+
+
+class _ZevPointer:
+    def __init__(self, projection, model, device):
+        self.projection = projection
+        self.layers = [(w.to(device), b.to(device)) for w, b in model.layers]
+        self.heads, self.temperature = model.heads, model.temperature
+
+    def __call__(self, hidden):
+        return self.projection(hidden)
+
+    def use_grouped_projection(self, capacity):
+        from flide import settings
+
+        # A graph chooses once per read bucket. Keep the merged GEMM for
+        # small reads and the fixed reduction order for invariant batches.
+        return capacity >= 64 and self.projection.weight.is_cuda and not settings.batch_invariant
+
+    def score_options(self, hidden, decisions, tasks=None):
+        if tasks is None or not hidden.is_contiguous():
+            q, k = self(hidden).chunk(2, dim=-1)
+        else:
+            from flide.kernels.pointer import project
+
+            # Q only at decision rows, K everywhere else. The packer keeps
+            # the leading placeholder per group and Zev.logits drops it.
+            q = k = project(hidden, self.projection.weight, self.projection.bias, tasks)
+        matches = q.index_select(0, decisions) * k
+        return _pointer_scores(matches, self.heads, self.layers, self.temperature)[:, None]
+
+
+@register("zev", format_ids=("zev",))
+class Zev(JevAny):
+    """Text-only causal option forks and a calibrated multi-head pointer readout."""
+
+    backbones = ("qwen3_5", "qwen3_5_text")
+    backbone_options = {"vision": False, "causal_options": True}
+    merge_lora = False
+    images = False
+    max_score_levels = 256
+    attention = "causal_options"
+    _score = Drex._score
+    max_state = max_row = max_tokens = 65536
+
+    @classmethod
+    def detect(cls, model_dir, config, decision_config):
+        meta = _meta(model_dir)
+        return (meta is not None and meta.get("decision_mode") == "pointer"
+                and meta.get("attention_mode") == cls.attention)
+
+    @classmethod
+    def run_dir(cls, model_dir):
+        if any((Path(model_dir) / d / "adapter_config.json").exists() for d in ("", "lora")):
+            raise ValueError("Zev inference requires a standalone checkpoint with embedded decision tokens")
+        return model_dir
+
+    def __init__(self, model_dir, tokenizer=None, temperature=None):
+        if tokenizer is None:
+            tokenizer = _saved_tokenizer(model_dir)
+        super().__init__(model_dir, tokenizer, temperature)
+        m = self.meta
+        if (m.get("decision_mode") != "pointer" or m.get("attention_mode") != self.attention
+                or m.get("chunk_interaction_layers") or m.get("multimodal")):
+            raise ValueError("Zev requires causal_options with a text pointer and no chunk interaction")
+        self.global_decision = bool(m.get("global_decision"))
+        self.heads = int(m.get("pointer_heads", 1))
+        if self.heads < 2 or self.dim % self.heads:
+            raise ValueError("Zev pointer_heads must be > 1 and divide head_dim")
+        self.width = self.dim // self.heads
+        h = m["head"]
+        hidden = h["residual.first.weight"].shape[0]
+        self.layers = []
+        for name, n, out in (("first", self.dim + self.heads, hidden),
+                             ("second", hidden, hidden), ("out", hidden, 1)):
+            w, b = (h[f"residual.{name}.{k}"].float() for k in ("weight", "bias"))
+            if w.shape != (out, n) or b.shape != (out,):
+                raise ValueError(f"invalid Zev residual.{name} shape")
+            self.layers.append((w, b))
+
+    def load_heads(self, backbone):
+        projection = super().load_heads(backbone)[READ]
+        return {READ: _ZevPointer(projection, self, backbone.device)}
+
+    def logits(self, rows):
+        x = torch.as_tensor(rows, dtype=torch.float32)
+        if x.shape[-1] == 1:
+            return x[1:, 0]  # Already scored and temperature-scaled on the device.
+        matches = x[1:, self.dim:] * x[0, :self.dim]
+        return _pointer_scores(matches, self.heads, self.layers, self.temperature)
+
+    def _group_key(self, name, q):
+        # Structured retrieval candidates with the same task share one decision.
+        if self.global_decision and isinstance(q, NoulQuestion) and isinstance(q.instructions, dict):
+            fields = q.instructions
+            field = "candidate_passage" if "candidate_passage" in fields else "candidate"
+            if isinstance(fields.get(field), str) and fields[field].strip():
+                task = {k: v for k, v in fields.items() if k not in (field, "candidate_title", "candidate_heading")}
+                criteria = q.criteria.model_dump(exclude_unset=True) if q.criteria is not None else None
+                return ("retrieval", json.dumps([task, criteria], sort_keys=True, ensure_ascii=False))
+        return ("single", name)
+
+    def plan(self, request, **options):
+        self._check(request)
+        if getattr(request, "media", None):
+            raise ValueError("Zev reads text only")
+        prefix = [self.state_id] + self._tokens(render(request.state, keep_empty=True))
+        groups = {}
+        for name, q in request.questions.items():
+            groups.setdefault(self._group_key(name, q), []).append(name)
+
+        suffixes, reads, segments, fields = [], [], [], {}
+        for names in groups.values():
+            branch, lengths, ends = [], [], []
+            for name in names:
+                q = request.questions[name]
+                kind, texts = _options(q, keep_empty=True)
+                instruction = [self.question_id] + self._tokens(render(q.instructions, keep_empty=True))
+                branch.extend(instruction)
+                spans = [[self.open_id] + self._tokens(t) + [self.close_id] for t in texts]
+                # Match evaluation's stable length sort, then read in API order.
+                order = sorted(range(len(spans)), key=lambda i: -len(spans[i]))
+                lengths.append((len(instruction), *(len(spans[i]) for i in order)))
+                positions = [0] * len(spans)
+                for i in order:
+                    branch.extend(spans[i])
+                    positions[i] = len(branch) - 1
+                fields[name] = (kind, len(texts), len(suffixes), len(ends))
+                ends.extend(positions)
+            branch.append(self.decide_id)
+            suffixes.append(branch)
+            reads.append((Read(READ, positions=(-1, *(e - len(branch) for e in ends))),))
+            segments.append(tuple(lengths))
+        plan = Plan(prefix, suffixes, reads, fields, attention=self.attention, segments=segments)
+        if plan.tokens > self.max_tokens:
+            raise ValueError(f"request is {plan.tokens} tokens, over the {self.max_tokens}-token limit")
+        return plan
+
+    def _question_logits(self, request, plan, outputs):
+        # Project the shared decision once, but normalize each candidate independently.
+        logits = [self.logits(branch[0]) for branch in outputs]
+        for name in request.questions:
+            kind, count, group, start = plan.data[name]
+            yield name, kind, logits[group][start:start + count]
+
 
 # SPDX-License-Identifier: Apache-2.0

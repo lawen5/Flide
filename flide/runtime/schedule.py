@@ -38,6 +38,15 @@ class MicroBatch:
         return self.layout.maps if self.layout else PackedMaps()
 
 
+def plan_levels(plan: Plan, start=0, marks=(), *, dense=False) -> int:
+    """Count recurrent slots before the plan is split into smaller jobs."""
+    if plan.attention == "causal_options":
+        # Even a completely cached state has a parent slot for its instructions.
+        return 1 + sum(map(len, plan.segments))
+    n = len(plan.prefix)
+    return int(start < n or dense) + sum(start < m < n for m in marks)
+
+
 def _piece(i: int, plan: Plan, branches: list[int], session: dict | None = None, first: bool = True) -> Piece:
     """`session` (start, resume, marks) resumes the prefix from a saved state; only the first piece of a plan
     saves states at the marks."""
@@ -45,6 +54,8 @@ def _piece(i: int, plan: Plan, branches: list[int], session: dict | None = None,
     if session:
         extra = {"start": session.get("start", 0), "resume": session.get("resume"),
                  "marks": session.get("marks", ()) if first else ()}
+    if plan.attention == "causal_options":
+        extra["option_groups"] = tuple(plan.segments[b] for b in branches)
     media = None if plan.branch_media is None else [plan.branch_media[b] for b in branches]
     job = Job(plan.prefix, [plan.suffixes[b] for b in branches], [plan.branch_reads(b) for b in branches],
               plan.vision, plan.positions, plan.offset, blocks=plan.attention == "blocks",
@@ -123,7 +134,7 @@ def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = 
                         limit = layout.limit
                         break
                     maps = PackedMaps.prefix(len(p.prefix), start, marks, workspace.pool.rows, dense=dense)
-                    depth = int(bool(live or dense)) + sum(start < m < len(p.prefix) for m in marks)
+                    depth = plan_levels(p, start, marks, dense=dense)
                     layout = planner.layout(p.tokens - start, depth, maps)
                     limit = layout.limit
                     if required <= limit:
@@ -139,7 +150,7 @@ def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = 
                 if live >= cap and live + cap > layout.limit:
                     cap = layout.limit
             split = split_plan(i, p, cap, session)
-            if p.prefix and planner:
+            if p.prefix and planner and p.attention != "causal_options":
                 for piece in split:
                     # Only the first piece writes optional checkpoints.
                     selected = layout if piece is split[0] else mandatory
@@ -152,6 +163,8 @@ def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = 
 
 def levels(job: Job) -> int:
     """Recurrent workspace slots. A complete pooled hit needs only its read lease."""
+    if job.option_groups:
+        return 1 + sum(map(len, job.option_groups))   # state plus each instruction
     if job.start and job.start == len(job.prefix) and isinstance(job.resume.states[job.start], PrefixCheckpoint):
         return 0
     return 1 + len({m for m in job.marks if job.start < m < len(job.prefix)})
@@ -179,7 +192,8 @@ def group(pieces: list[Piece], budget: int, slots: int | None = None, *, planner
                                          f"unsplittable piece needs {t}")
         candidate = layout
         if cur.pieces:
-            full = cur.tokens + t > budget or (slots is not None and held + n > slots)
+            full = (cur.tokens + t > budget or (slots is not None and held + n > slots)
+                    or bool(piece.job.option_groups) != bool(cur.pieces[0].job.option_groups))
             if not full and planner:
                 candidate = planner.layout(cur.tokens + t, held + n, cur.maps + layout.maps)
                 full = candidate.tokens > candidate.limit

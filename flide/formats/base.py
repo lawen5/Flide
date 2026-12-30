@@ -79,6 +79,10 @@ class Plan:
     question; every other layer reads the sequence causally, so a question still hears the ones before it there. It
     needs a backbone with `set_attention`, and takes no session states.
 
+    `attention` "causal_options": each suffix ends in a decision shared by its questions.
+    `segments` holds one group per suffix, each question described by its instruction length
+    followed by its option lengths. Options fork from the instruction with shared positions.
+
     Media inside the branches: `branch_media` is None, or one entry per branch, None for a branch of text, else (spans,
     value): `spans` are (start, rows) pairs inside the branch's own tokens, start counted from its first token, and the
     backbone's `embed_media` turns `value` into the embeddings of all those rows, written over the spans in order (the

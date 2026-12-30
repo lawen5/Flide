@@ -22,7 +22,7 @@ from ..formats.checkpoint import FileConfig, model_config, resolve_model
 from ..backbones.pack import PACKED_INPUT_BYTES, Job, pack
 from ..backbones import quant
 from .env import async_copies, check_cuda, check_torch, copies_done, empty_cache, synchronize, torch_fix
-from .schedule import MicroBatch, group as group_pieces, schedule, split_plan
+from .schedule import MicroBatch, group as group_pieces, plan_levels, schedule, split_plan
 from ..kernels import gpu, launcher
 from . import kcache
 from .memory import HybridMemoryManager, MemoryBudget
@@ -105,8 +105,11 @@ def _is_multimodal_plan(plan: Plan) -> bool:
 
 
 def _blocks(plan: Plan) -> bool:
-    """Whether a plan reads any of its prefix both ways, attention "blocks" or "prefix" (formats.base.Plan); ValueError
-    for an attention no backbone runs."""
+    """Whether a plan needs a custom attention layout that ordinary causal graphs cannot run."""
+    if plan.attention == "causal_options":
+        if not plan.prefix or not plan.segments or len(plan.segments) != len(plan.suffixes):
+            raise ValueError("causal_options needs a prefix and one group per suffix")
+        return True
     if plan.attention not in ("causal", "blocks", "prefix", "set"):
         raise ValueError(f"unknown attention {plan.attention!r}")
     if plan.attention == "prefix" and not plan.prefix:
@@ -116,9 +119,10 @@ def _blocks(plan: Plan) -> bool:
     return plan.attention != "causal"
 
 
-def _capability(plan: Plan) -> str:
-    """The backbone or graphs attribute that says it runs the plan's attention."""
-    return {"prefix": "prefix_attention", "set": "set_attention"}.get(plan.attention, "block_attention")
+def _capability(attention: str) -> str:
+    """The backbone or graphs attribute that advertises this attention layout."""
+    return {"prefix": "prefix_attention", "set": "set_attention",
+            "causal_options": "option_attention"}.get(attention, "block_attention")
 
 
 def _flag(plan: Plan):
@@ -391,6 +395,7 @@ class Engine:
         if self.experimental_prefix_tree:
             self.format._prefix_tree_media_keys = True
         options = {**getattr(self.format, "backbone_options", family.backbone_options), **(backbone_options or {})}
+        needs = getattr(self.format, "attention", "causal")
         if family.merge_lora:
             options["merge_lora"] = True
         tp_size = int(options.pop("tp", 1) or 1)
@@ -399,8 +404,13 @@ class Engine:
         # Runtime memory planning is selected from the loaded shard's spec below.
         hit_graphs = (cuda_runtime and self.experimental_prefix_tree
                       and getattr(backbone_cls, "unified_prefix", False))
-        self.hit_graphs = None
-        if hit_graphs or (cuda_runtime and tp_size > 1 and self.experimental_prefix_tree):
+        self.hit_graphs = self.option_graphs = None
+        capture_options = False
+        if needs == "causal_options":
+            capture_options = (cuda_runtime and tp_size == 1 and capture is not False and options.get("cuda_graphs", True)
+                               and not adapters and not getattr(self.format, "midloop", None))
+            options["cuda_graphs"] = False  # ordinary flat graphs cannot express option forks
+        elif hit_graphs or (cuda_runtime and tp_size > 1 and self.experimental_prefix_tree):
             if tp_size == 1 and capture is not False and options.get("cuda_graphs", True):
                 self.hit_graphs = backbone_cls.prefix_hit_graphs(config)
             options["cuda_graphs"] = False
@@ -443,10 +453,8 @@ class Engine:
         elif self.prefill_chunk and not getattr(self.backbone, "chunked_prefill", False):
             log.warning("--prefill-chunk: the %s backbone runs every prefix whole%s", config.model_type,
                         " under tensor parallelism" if tp_size > 1 else "")
-        needs = getattr(self.format, "attention", "causal")
-        if needs != "causal" and not getattr(self.backbone, "prefix_attention" if needs == "prefix" else "block_attention",
-                                             False):
-            raise ValueError(f"{self.model_dir} reads with block attention, which the {config.model_type} backbone "
+        if needs != "causal" and not getattr(self.backbone, _capability(needs), False):
+            raise ValueError(f"{self.model_dir} needs {needs} attention, which the {config.model_type} backbone "
                              "does not run")
         midloop = getattr(self.format, "midloop", None)
         if midloop:   # layers run again inside the pass (the checkpoint's recurrent depth)
@@ -455,6 +463,13 @@ class Engine:
                                  "does not" + (" under tensor parallelism" if tp_size > 1 else ""))
             self.backbone.set_midloop(midloop)
         self.heads = self.format.load_heads(self.backbone)
+        if capture_options and hasattr(self.backbone, "option_graph_runner"):
+            self.option_graphs = self.backbone.option_graph_runner(
+                paged=self.experimental_prefix_tree or bool(prefill_chunk))
+        if self.option_graphs is not None and len(self.heads) == 1:
+            head = next(iter(self.heads.values()))
+            if hasattr(head, "score_options"):
+                self.option_graphs.head = head
         self.eager_tokens = eager_tokens(config.model_type, self.backbone) if tp_size == 1 else None
         self.budget = budget or default_budget(_total_memory(device))
         self._budget_given = budget is not None
@@ -471,7 +486,7 @@ class Engine:
         if self.experimental_prefix_tree:
             if pooled:
                 if (not spec.attention or not getattr(self.backbone, "session_states", True)
-                        or needs != "causal" or adapters or midloop):
+                        or needs not in ("causal", "causal_options") or adapters or midloop):
                     raise ValueError(f"--prefix-tree: {config.model_type} does not support prefix reuse in this mode")
             elif not hasattr(getattr(self.backbone, "_local", self.backbone), "forward_tree"):
                 raise ValueError(f"--prefix-tree: the {config.model_type} backbone has no prefix-tree forward")
@@ -484,8 +499,8 @@ class Engine:
         if cache_enabled and not getattr(self.backbone, "session_states", True):
             log.info("%s keeps no session states yet: the session cache is off", config.model_type)
             cache_enabled = False
-        if cache_enabled and needs != "causal":
-            log.info("the %s family reads its prefix both ways (attention %r), so the session cache is off",
+        if cache_enabled and needs != "causal" and not (pooled and needs == "causal_options"):
+            log.info("the %s family uses %r attention, so the session cache is off",
                      family.name, needs)
             cache_enabled = False
         if cache_enabled and tp_size > 1 and not pooled:
@@ -570,10 +585,13 @@ class Engine:
                 self._diagnostic_graphs = self.backbone.request_graphs(live=True)
             if hasattr(self._diagnostic_graphs, "capture_live"):
                 self._diagnostic_graphs.capture_live(spec, max_tokens=limit or self.format.whole_stream)
-        if pooled and self.hit_graphs is not None:
-            max_suffix = min(limit or self.budget, self.budget)
-            self.hit_graphs.profile(self.backbone, spec, max_suffix,
-                                    model_limit=self._model_context, request_limit=self._requested_tokens)
+        pooled_graphs = self.option_graphs or self.hit_graphs
+        if pooled and pooled_graphs is not None:
+            if self.option_graphs is not None:
+                self.backbone.option_graphs = self.option_graphs
+            max_tokens = min(limit or self.budget, self.budget)
+            pooled_graphs.profile(self.backbone, spec, max_tokens,
+                                  model_limit=self._model_context, request_limit=self._requested_tokens)
         if pooled and hasattr(self._diagnostic_graphs, "lock_capture"):
             # Even capture=False fixes an empty replay set. The remaining device
             # memory is about to be committed to the runtime pool.
@@ -602,7 +620,7 @@ class Engine:
                 graphs.capture_tree(max_tokens=limit)
         n_graphs = sum(len(getattr(runner, key, None) or {}) for runner, key in (
             (self._diagnostic_graphs, "graphs"), (self._diagnostic_graphs, "sgraphs"),
-            (self.hit_graphs, "graphs")))
+            (pooled_graphs, "graphs")))
         if kernels:
             kcache.progress(False)
         log.info("loaded %s as %s on %s in %.1fs", self.model_dir, family.name, config.model_type,
@@ -694,7 +712,7 @@ class Engine:
         # The device snapshot includes resident session/live samples. Only
         # their unsampled shapes and discarded prefix probes need more space.
         graphs = getattr(self, "_diagnostic_graphs", None)
-        hits = getattr(self, "hit_graphs", None)
+        hits = getattr(self, "option_graphs", None) or getattr(self, "hit_graphs", None)
         session_plan = getattr(graphs, "graph_plan", None)
         hit_plan = getattr(hits, "graph_plan", None)
         plans = [p for p in (session_plan, hit_plan) if p is not None]
@@ -724,6 +742,8 @@ class Engine:
         if not self._tp_pool and hasattr(graphs, "bind_live"):
             graphs.bind_live(pool)
         if hit_plan is not None:
+            if getattr(self, "option_graphs", None) is not None:
+                self.option_graphs.max_levels = plan.max_levels
             hits.bind(self.backbone)
         ws = self.backbone.layer_workspace
         self.pool_profile = dict(
@@ -788,6 +808,8 @@ class Engine:
         self.model_dir = resolve_model(model)
         config = model_config(self.model_dir)
         family = formats.detect(self.model_dir, config, format)
+        if getattr(family, "attention", None) == "causal_options":
+            raise ValueError(f"{model}: isolated options require a standalone checkpoint")
         if family.merge_lora:
             raise ValueError(f"{model}: the {family.name} release serves its adapter merged into the weights; serve it "
                              "alone, without --lora")
@@ -797,9 +819,8 @@ class Engine:
         if self.experimental_prefix_tree:
             self.format._prefix_tree_media_keys = True
         needs = getattr(self.format, "attention", "causal")
-        if needs != "causal" and not getattr(share.backbone, "prefix_attention" if needs == "prefix" else "block_attention",
-                                             False):
-            raise ValueError(f"{self.model_dir} reads with block attention, which the {config.model_type} backbone "
+        if needs != "causal" and not getattr(share.backbone, _capability(needs), False):
+            raise ValueError(f"{self.model_dir} needs {needs} attention, which the {config.model_type} backbone "
                              "does not run")
         if getattr(self.format, "midloop", None):
             raise ValueError(f"{self.model_dir} runs layers again (midloop): serve it alone, without --lora")
@@ -949,7 +970,7 @@ class Engine:
         for p in plans:
             if reserved is None:
                 self._check_context(p)
-            if p is not None and _blocks(p) and not getattr(self.backbone, _capability(p), False):
+            if p is not None and _blocks(p) and not getattr(self.backbone, _capability(p.attention), False):
                 raise ValueError(f"this backbone does not run attention {p.attention!r}")
             if p is not None and p.branch_media is not None:
                 _check_media(p, self.backbone)
@@ -1011,14 +1032,30 @@ class Engine:
             indexed = pool is not None or append_io is not None
             inputs = None
             grouped = self.sessions is not None and self.sessions.store is not None
-            if managed and ws.packed_inputs and (indexed or grouped or not any(j.start or j.marks for j in jobs)):
+            leased_inputs = managed and ws.packed_inputs and (indexed or grouped or not any(j.start or j.marks for j in jobs))
+            if leased_inputs:
                 context = maps.rows if grouped else (mb.tokens + maps.external if maps.external else 0)
                 writers.enter_context(ws.borrow(mb.tokens, mb.layout.levels if mb.layout else 1,
                                                 context, index_bytes=maps.nbytes))
-                inputs = ws.input_buffer(mb.tokens * PACKED_INPUT_BYTES)
+                if not jobs[0].option_groups:
+                    inputs = ws.input_buffer(mb.tokens * PACKED_INPUT_BYTES)
+                else:
+                    ws._reset_forward()
             batch = pack(jobs, self.backbone.device, indexed_context=indexed, input_buffer=inputs)
+            option_head = None
+            if jobs[0].option_groups and batch.groups[0].head is not None:
+                group = batch.groups[0]
+                head = self.heads.get(group.head)
+                if hasattr(head, "score_options"):
+                    option_head = head
+                    # Only borrow a graph result when the workspace lease covers
+                    # the host copy too. Standalone forwards own their outputs.
+                    if (leased_inputs and not self._kept(group.head)
+                            and getattr(self.backbone, "option_graphs", None) is not None):
+                        batch.cache["option_head"] = head
             # Splitting a plan's branches can leave the piece with the save points reading only early layers.
-            if batch.marks and FINAL not in batch.reads and self.backbone.num_layers not in batch.reads:
+            if (batch.marks and not jobs[0].option_groups and FINAL not in batch.reads
+                    and self.backbone.num_layers not in batch.reads):
                 batch.marks.clear()
             shape = budget
             while shape < mb.tokens:
@@ -1047,7 +1084,7 @@ class Engine:
                         batch.cache["state_io"] = io
                         batch.marks = {j: marks for j, marks in batch.marks.items()
                                        if any((j, pos) in io.marks for pos in marks)}
-                        if (self.hit_graphs is not None and direct and batch.n_jobs == 1
+                        if (self.hit_graphs is not None and not jobs[0].option_groups and direct and batch.n_jobs == 1
                                 and batch.n_prefix_tokens == 0 and not batch.marks
                                 and not batch.vision and batch.media_rows is None and batch.pos3 is None):
                             hidden = self.hit_graphs.run(self.backbone, batch, io)
@@ -1079,8 +1116,14 @@ class Engine:
                     )
             ys = []
             for g in batch.groups:
-                h = hidden[g.layer][g.start: g.end]
-                y = self.heads[g.head](h) if g.head is not None else h
+                y = batch.cache.pop("option_logits", None) if option_head is not None else None
+                if y is None:
+                    h = hidden[g.layer][g.start: g.end]
+                    if option_head is not None:
+                        from .option_tree import option_indices
+                        y = option_head.score_options(h, *option_indices(option_head, g.owners, h))
+                    else:
+                        y = self.heads[g.head](h) if g.head is not None else h
                 ys.append(self._host(y, g.head))
             # what collect needs: where each piece's branches go, not its jobs (a resumed job holds its state)
             owners = [(q.request, q.branches) for q in mb.pieces]
@@ -1275,6 +1318,9 @@ class Engine:
             return False
         if getattr(self.backbone, "midloop", None) is not None:
             return False
+        if plan.attention == "causal_options":
+            # The request state is causal. Isolated options only occur after it.
+            return bool(plan.prefix and getattr(self, "runtime_pool", None))
         if _blocks(plan):
             return False
         if not plan.prefix:
@@ -1780,7 +1826,8 @@ class Engine:
                 f"KV/state and workspace for {n} tokens exceed the cold prefix limit "
                 f"{bounds.max_prefix} tokens")
         index_bytes = chunk_map_bytes(n, pool.rows, chunk) if ws.packed_inputs else 0
-        limit = ws.token_limit(ws.storage.nbytes, index_bytes=index_bytes)
+        slots = plan_levels(plan)
+        limit = ws.token_limit(ws.storage.nbytes, slots, index_bytes=index_bytes)
         if chunk + 2 > limit or private > pool.blocks:
             raise WorkspaceCapacityError(
                 f"chunked prefill for {n} tokens needs {private} private KV/state blocks plus "
@@ -1790,7 +1837,7 @@ class Engine:
         tail_budget = min(budget, limit)
         last = (n - 1) // chunk * chunk
         tail = n - last + sum(map(len, plan.suffixes))
-        if tail > tail_budget:
+        if tail > tail_budget or plan.attention == "causal_options":
             # Finish the prefix once, then share its read-only history across suffix batches.
             last = n
             tail = max(piece.job.tokens for piece in split_plan(0, plan, tail_budget, {"start": n}))
@@ -1912,7 +1959,8 @@ class Engine:
                 # Plan mandatory reads first. Optional writes are priced only at packing.
                 single = (PackedMaps.prefix(n, start, (), pool.rows)
                           if ws.packed_inputs and self.sessions is not None else PackedMaps())
-                packed = planner.layout(p.tokens - start, int(start < n), single)
+                depth = plan_levels(p, start)
+                packed = planner.layout(p.tokens - start, depth, single)
                 single_limit = packed.limit
                 chunked = (resumable and self.prefill_chunk and getattr(self.backbone, "chunked_prefill", False)
                            and n - start > self.prefill_chunk)
@@ -1982,7 +2030,8 @@ class Engine:
         with contextlib.ExitStack() as active:
             # Keep the same workspace for every chunk and suffix of this request.
             ws = self.backbone.layer_workspace
-            active.enter_context(ws.borrow(layout.workspace_tokens, 1, index_bytes=layout.index_bytes))
+            slots = plan_levels(plan)
+            active.enter_context(ws.borrow(layout.workspace_tokens, slots, index_bytes=layout.index_bytes))
             with pool.prepare([(0, n)], reads, active, resumes=resumes, required=True, reserved=writer) as owner:
                 mark = owner.marks[0, n][0]
                 owner.accumulator = ws.accumulator
@@ -2377,8 +2426,8 @@ class Engine:
                     marks = ()
                 else:
                     pending.add(key)
-            if (marks and start < fork < len(p.prefix) and fork >= self.sessions.min_tokens
-                    and (fork - start) % BLOCK == 0):
+            if (p.attention != "causal_options" and marks and start < fork < len(p.prefix)
+                    and fork >= self.sessions.min_tokens and (fork - start) % BLOCK == 0):
                 # A previous request matched these pages but did not leave
                 # a GDN checkpoint there. Learn the fork during this forward.
                 key = tuple(p.prefix[:fork])
@@ -2489,7 +2538,7 @@ class Engine:
             head = plan.branch_reads(0)[0].head
             return self.heads[head](hidden) if head is not None else hidden
         blocks = _blocks(plan)
-        if blocks and not getattr(graphs, _capability(plan), False):
+        if blocks and not getattr(graphs, _capability(plan.attention), False):
             return None
         if self._branch_spots(plan) is not None:   # flat graphs only
             item = self._flat_item(plan, graphs) if hasattr(graphs, "run_flat") else None
@@ -2564,7 +2613,7 @@ class Engine:
         if plan.branch_media is not None and not self._media_graphs(plan, graphs):
             return None
         blocks = _blocks(plan)
-        if blocks and not getattr(graphs, _capability(plan), False):
+        if blocks and not getattr(graphs, _capability(plan.attention), False):
             return None
         bspots = self._branch_spots(plan)
         if bspots is not None:   # the session cache reads last tokens only

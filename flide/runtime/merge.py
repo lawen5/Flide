@@ -19,6 +19,8 @@ def _reads(plan) -> list:
 
 
 def _key(plan):
+    if plan.attention == "causal_options":
+        return None  # each decision owns its original group of questions
     if plan.vision is not None or not plan.prefix or not plan.suffixes or getattr(plan, "vllm_ref", None) is not None:
         return None   # a vllm_ref plan lends and gives back its own vLLM request's blocks (integrations.vllm_kv)
     positions = None if plan.positions is None else tuple(int(v) for v in plan.positions.reshape(-1).tolist())
