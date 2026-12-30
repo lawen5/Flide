@@ -14,7 +14,8 @@ from flide.runtime.merge import group
 from flide.runtime.option_tree import option_layout, option_tree
 from flide.runtime.schedule import levels, schedule
 
-kev = pytest.importorskip("flide_kev")
+Zev = pytest.importorskip("flide_zev").Zev
+V1 = pytest.importorskip("_pointer").V1
 
 
 class Tokenizer:
@@ -22,7 +23,7 @@ class Tokenizer:
     unk_token_id = -1
 
     def convert_tokens_to_ids(self, token):
-        return kev.V1.index(token)
+        return V1.index(token)
 
     def __call__(self, text, **kw):
         return SimpleNamespace(input_ids=list(map(ord, text)))
@@ -38,7 +39,7 @@ def zev(tmp_path):
         head[key + ".bias"] = torch.randn(out, generator=rng) * .2
     torch.save(dict(head=head, head_dim=16, pointer_heads=8, decision_mode="pointer", global_decision=True,
                     attention_mode="causal_options", temperature=1.7), tmp_path / "head.pt")
-    return kev.Zev(str(tmp_path), Tokenizer())
+    return Zev(str(tmp_path), Tokenizer())
 
 
 def request(**questions):
@@ -53,13 +54,102 @@ def visible(tree, row):
     return [i for lo, hi in tree.key_ranges[:, row].reshape(-1, 2) for i in range(lo, hi)]
 
 
+def test_zev_plugin_entry_point():
+    from importlib.metadata import entry_points
+
+    plugins = entry_points(group="flide.formats")
+    if "kev" not in plugins.names:
+        pytest.skip("Flide plugins are not installed")
+    assert plugins["zev"].value == "flide_zev:Zev"
+    assert plugins["zev"].load() is Zev
+
+
+def test_zev_request_limit_reaches_planners(zev):
+    from flide.api.serve import _family_options
+
+    req = request(a=candidate("A"), b=candidate("B"), c=candidate("C", "other"))
+    size = zev.plan(req).tokens
+    assert zev.max_request_tokens == 65536
+    options = _family_options(Zev, {"max_request_tokens": size, "max_branch_tokens": 1})
+    assert options == {"max_request_tokens": size}
+    limited = Zev(zev.model_dir, Tokenizer(), **options).for_thread()
+    assert limited.max_request_tokens == size
+    assert limited.plan(req).tokens == size
+    req.state += "x"
+    with pytest.raises(ValueError, match=f"over the {size}-token limit"):
+        limited.plan(req)
+    assert zev.plan(req).tokens == size + 1
+    req.state += "x" * (65536 - size)
+    with pytest.raises(ValueError, match="over the 65536-token limit"):
+        zev.plan(req)
+    extended = Zev(zev.model_dir, Tokenizer(), max_request_tokens=65537)
+    assert extended.plan(req).tokens == 65537
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+def test_zev_invalid_request_limit(zev, limit):
+    with pytest.raises(ValueError, match="max_request_tokens"):
+        Zev(zev.model_dir, Tokenizer(), max_request_tokens=limit)
+
+
+def test_zev_many_questions_are_scheduled_once(zev):
+    req = request(**{f"q{i}": dict(type="noul", instructions=str(i)) for i in range(129)})
+    plan = zev.plan(req)
+    batches = schedule([plan], 256)
+    assert len(batches) > 1
+    branches = [i for batch in batches for piece in batch.pieces for i in piece.branches]
+    assert sorted(branches) == list(range(129))
+    assert not any(hasattr(type(zev), name) for name in (
+        "max_questions", "max_state", "max_row", "max_images", "pixel_budget", "processor"))
+
+
+def test_zev_large_shared_decision_stays_together(zev):
+    req = request(**{f"q{i}": candidate(str(i)) for i in range(65)}, extra=candidate("x", "other"))
+    plan = zev.plan(req)
+    assert list(map(len, plan.segments)) == [65, 1]
+    first, second = schedule([plan], len(plan.prefix) + len(plan.suffixes[0]))
+    for batch in (first, second):
+        piece, = batch.pieces
+        index, = piece.branches
+        assert piece.job.option_groups == (plan.segments[index],)
+    assert {first.pieces[0].branches[0], second.pieces[0].branches[0]} == {0, 1}
+
+
+@pytest.mark.parametrize("field", ["images", "media"])
+def test_zev_rejects_media(zev, field):
+    req = SystemOneRequest(state="s", questions={"q": candidate("x")}, **{field: ["file"]})
+    with pytest.raises(ValueError, match="text only"):
+        zev.plan(req)
+
+
+def test_zev_question_validation(zev):
+    with pytest.raises(ValueError, match="false and true"):
+        zev.plan(request(q=dict(type="noul", criteria={"other": "x"})))
+    with pytest.raises(ValueError, match="two levels"):
+        zev.plan(request(q=dict(type="score", criteria=["one"])))
+
+
+def test_jevany_keeps_its_question_limit(zev, tmp_path):
+    from flide_kev import JevAny
+
+    meta = dict(zev.meta, pointer_heads=1, attention_mode="causal")
+    torch.save(meta, tmp_path / "head.pt")
+    model = JevAny(str(tmp_path), Tokenizer())
+    questions = {f"q{i}": dict(type="noul", instructions="x") for i in range(64)}
+    assert len(model.plan(request(**questions)).suffixes) == 64
+    with pytest.raises(ValueError, match="maximum is 64"):
+        model.plan(request(**questions, extra=candidate("x")))
+
+
 def test_standalone_detection_and_multihead_residual(zev, tmp_path):
-    assert kev.Zev.detect(str(tmp_path), None, None)
-    assert not kev.JevAny.detect(str(tmp_path), None, None)
-    assert kev.Zev.run_dir(str(tmp_path)) == str(tmp_path)
+    from flide_kev import JevAny
+
+    assert Zev.detect(str(tmp_path), None, None)
+    assert not JevAny.detect(str(tmp_path), None, None)
+    assert Zev.run_dir(str(tmp_path)) == str(tmp_path)
     (tmp_path / "adapter_config.json").write_text("{}")
     with pytest.raises(ValueError, match="standalone"):
-        kev.Zev.run_dir(str(tmp_path))
+        Zev.run_dir(str(tmp_path))
     h = torch.arange(28).view(4, 7).float() / 14
     w = zev.meta["head"]
 
@@ -1033,6 +1123,22 @@ def test_zev_invariant_eager_and_replay(monkeypatch):
         torch.testing.assert_close(run([red], clear=True), [a], rtol=0, atol=0)
         torch.testing.assert_close(run([red, blue], 192), [a, b], rtol=0, atol=0)
         torch.testing.assert_close(run([longer], 192), [c], rtol=0, atol=0)
+
+    # Compare a split request with independently planned questions in eager mode.
+    req = request(**{f"q{i}": dict(type="noul", instructions=str(i)) for i in range(65)})
+    plan = eng.format.plan(req)
+    eng.backbone.option_graphs = None
+    singles = [eng.format.plan(request(**{key: q})) for key, q in req.questions.items()]
+    reference, _ = eng.run_plans(singles, budget=128)
+    eng.backbone.option_graphs = graphs
+    before = graphs.replays
+    (outputs,), stats = eng.run_plans([plan], budget=256)
+    assert stats["micro_batches"] > 1 and graphs.replays > before
+    torch.testing.assert_close(torch.tensor(outputs), torch.tensor([o[0] for o in reference]), atol=0, rtol=0)
+    response, _ = eng.format.finish(req, plan, outputs)
+    assert list(response.answers) == list(req.questions)
+    assert response.usage.output_tokens == 65
+    eng.memory_manager.check_invariants()
 
 
 # SPDX-License-Identifier: Apache-2.0
