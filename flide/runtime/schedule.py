@@ -63,6 +63,71 @@ def _piece(i: int, plan: Plan, branches: list[int], session: dict | None = None,
     return Piece(i, branches, job)
 
 
+def option_ranges(plan: Plan, budget: int, start: int, slots: int | None, planner: PackedPlanner | None,
+                  maps: PackedMaps, *, first_maps: PackedMaps | None = None) -> tuple[range, ...]:
+    """Pack whole decision groups. A cached root still occupies one recurrent slot.
+
+    The token budget is a batching target. Only the workspace and slot limits
+    are hard constraints, including for a group running alone.
+    """
+    live = len(plan.prefix) - start
+    room = budget if live >= budget else budget - live
+    # Most plans fit as a whole. Reuse the admitted limit in that case.
+    total = plan.tokens - start
+    depth = plan_levels(plan, start)
+    if (total <= budget and (slots is None or depth <= slots)
+            and (planner is None or total <= planner.layout(total, depth, first_maps or maps).limit)):
+        return (range(len(plan.suffixes)),)
+
+    left, tokens, depth = 0, 0, 1
+    ranges = []
+    for b, (suffix, group) in enumerate(zip(plan.suffixes, plan.segments, strict=True)):
+        size, count = len(suffix), len(group)
+        while True:
+            rows, levels = live + tokens + size, depth + count
+            metadata = first_maps if left == 0 and first_maps is not None else maps
+            limit = planner.layout(rows, levels, metadata).limit if planner else None
+            if ((slots is None or levels <= slots) and (limit is None or rows <= limit)
+                    and (b == left or tokens + size <= room)):
+                break
+            if b == left:
+                if slots is not None and levels > slots:
+                    raise WorkspaceCapacityError(f"decision group {b} needs {levels} recurrent slots, limit {slots}")
+                raise WorkspaceCapacityError(
+                    f"decision group {b} needs {rows} tokens with {levels} recurrent slots, workspace limit {limit}")
+            ranges.append(range(left, b))
+            left, tokens, depth = b, 0, 1
+        tokens += size
+        depth += count
+    ranges.append(range(left, len(plan.suffixes)))
+    return tuple(ranges)
+
+
+def option_pieces(i: int, plan: Plan, ranges: tuple[range, ...], session: dict | None) -> list[Piece]:
+    return [_piece(i, plan, list(branches), session, first=branches.start == 0) for branches in ranges]
+
+
+def _schedule_options(i, plan, budget, session, slots, planner, indexed):
+    start = (session or {}).get("start", 0)
+    maps = PackedMaps()
+    first_maps = None
+    if planner and indexed and session:
+        page = planner.workspace.pool.rows
+        dense = bool(start and not isinstance(session["resume"].states[start], PrefixCheckpoint))
+        n = len(plan.prefix)
+        maps = PackedMaps.prefix(n, start, (), page, dense=dense)
+        if session["marks"]:
+            # Only the first piece saves the state. Drop the optional write
+            # if even its first group cannot carry the write metadata.
+            first_maps = PackedMaps.prefix(n, start, session["marks"], page, dense=dense)
+            first = planner.layout(n - start + len(plan.suffixes[0]), 1 + len(plan.segments[0]), first_maps)
+            if first.tokens > first.limit:
+                session = dict(session, marks=())
+                first_maps = None
+    ranges = option_ranges(plan, budget, start, slots, planner, maps, first_maps=first_maps)
+    return option_pieces(i, plan, ranges, session)
+
+
 def split_plan(i: int, plan: Plan, budget: int, session: dict | None = None) -> list[Piece]:
     if plan.branch_media is not None and (not plan.prefix or len(plan.branch_media) != len(plan.suffixes)):
         raise ValueError("media inside branches needs a prefix and one entry per branch")
@@ -117,6 +182,9 @@ def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = 
     for i, p in enumerate(plans):
         if p is not None:
             session = (sessions or {}).get(i)
+            if p.attention == "causal_options":
+                pieces.extend(_schedule_options(i, p, budget, session, slots, planner, indexed))
+                continue
             cap = budget
             layout = requests[i].packed if requests else None
             if grouped and p.prefix and layout is None:
@@ -150,7 +218,7 @@ def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = 
                 if live >= cap and live + cap > layout.limit:
                     cap = layout.limit
             split = split_plan(i, p, cap, session)
-            if p.prefix and planner and p.attention != "causal_options":
+            if p.prefix and planner:
                 for piece in split:
                     # Only the first piece writes optional checkpoints.
                     selected = layout if piece is split[0] else mandatory

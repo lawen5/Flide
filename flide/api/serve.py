@@ -189,7 +189,9 @@ def run(args) -> None:
     # The online batcher uses every flat graph. Capture them before sizing
     # the runtime pool so their resident allocations are already paid.
     capture_options = {}
-    if not args.no_cuda_graphs and str(args.device).startswith("cuda"):
+    if args.cuda_graph_max_tokens is not None:
+        capture_options["capture"] = args.cuda_graph_max_tokens
+    elif not args.no_cuda_graphs and str(args.device).startswith("cuda"):
         run_dir = getattr(family, "run_dir", lambda path: path)(model_dir)
         run_config = config if run_dir == model_dir else model_config(run_dir)
         kind = getattr(run_config, "model_type", None)
@@ -317,7 +319,10 @@ def add_parser(sub) -> None:
                    help="fetch media that requests give as http(s) URLs; the server then reaches any address it can")
     s.add_argument("--max-media-mb", type=float, default=None,
                    help="largest image or video a request may carry, in MiB once decoded (default 64)")
-    s.add_argument("--no-cuda-graphs", action="store_true", help="run every request eagerly")
+    graphs = s.add_mutually_exclusive_group()
+    graphs.add_argument("--no-cuda-graphs", action="store_true", help="run every request eagerly")
+    graphs.add_argument("--cuda-graph-max-tokens", type=_positive_int, metavar="N",
+                        help="upper token limit for CUDA graph capture at startup (Zev default 8192)")
     s.add_argument("--batch-invariant", action="store_true",
                    help="batch-invariant products: every request gets the same bits at any load (slower)")
     s.add_argument("--attention-backend", choices=["auto", "triton", "cute"], default=None,

@@ -1595,7 +1595,9 @@ class Qwen35(Backbone):
     @reuse_workspace
     def _attention_tree_layer(
         self, m, w, x, cos, sin, plan, key_ranges_dev, page_table_dev,
-        resume_items: list, save_chains: dict, saved_out: dict, i: int, rows=None, arena=None, shared_io=None, scratch=torch):
+        resume_items: list, save_chains: dict, saved_out: dict, i: int, rows=None, arena=None, shared_io=None,
+        tiles=None, scratch=torch,
+    ):
         """Full-attention over a breadth-first TreePlan using TensorCore-tiled 3/4-span `attention_tree`."""
         # Keep the full projection for snapshots, including on the last layer.
         q, gate, k, v = attention_qkv(m, w, x, None if save_chains else rows, cos, sin, scratch)
@@ -1682,7 +1684,7 @@ class Qwen35(Backbone):
                 pt = page_table_dev
 
         o = attention_tree(
-            q, k, v, kr, scale=m.scaling,
+            q, k, v, kr, scale=m.scaling, tiles=tiles,
             k_pool=k_pool, v_pool=v_pool, page_table=pt, scratch=scratch, page_size=shared_io.pool.rows if shared_io is not None else int(plan.page_size),
         )
         return mm(gate_out(o, gate, scratch), w["o"])
@@ -1698,6 +1700,7 @@ class Qwen35(Backbone):
         inputs_embeds: torch.Tensor | None = None,
         arena=None,
         state_io=None,
+        attention_tiles=None,
     ):
         """Single-pass breadth-first prefix-tree forward for --prefix-tree.
 
@@ -1732,6 +1735,7 @@ class Qwen35(Backbone):
         resume_items = [(nid, entry, st) for nid, (entry, st) in (resumes or {}).items()]
         resume_by_nid = {nid: (entry, st) for nid, entry, st in resume_items}
         lay = self._gdn_tree_layout(plan, resume_items, save_nodes, dev, state_io)
+        lay["attention_tiles"] = attention_tiles
         maps = ws if state_io is not None and ws is not None and ws.pool is not None else None
         if state_io is None:
             key_ranges_dev = torch.as_tensor(plan.key_ranges, dtype=torch.int32, device=dev)
@@ -1777,12 +1781,15 @@ class Qwen35(Backbone):
     def _tree_layers(self, h, cos, sin, plan, lay, read_rows, key_ranges_dev, page_table_dev,
                      resume_items, save_chains, saved_out, state_io, inputs_embeds=None, arena=None):
         """Shared eager and captured tree computation. All per-request indices are tensor inputs."""
+        full_tiles, read_tiles = lay.get("attention_tiles") or (None, None)
+
         def mix(layer, w, x, i, rows):
             if self.layer_types[i] == "linear_attention":
                 return self._gated_delta(layer.linear_attn, w, x, lay, resume_items, saved_out, i, tree=True)
             return self._attention_tree_layer(
                 layer.self_attn, w, x, cos, sin, plan, key_ranges_dev, page_table_dev,
                 resume_items, save_chains, saved_out, i, rows=rows, arena=arena, shared_io=state_io,
+                tiles=full_tiles if rows is None else read_tiles,
             )
 
         out = self._forward_layers(h, self.num_layers, {FINAL: read_rows}, inputs_embeds, mix, tree=True)

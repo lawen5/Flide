@@ -4,17 +4,40 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from ... import settings
 from ...formats.base import FINAL
+from ...kernels.attention import _config
+from ...kernels.attention_tree import TreeTiles
 from ...runtime.memory.workspace import with_workspace
-from ...runtime.option_tree import OptionNodes, option_tree
+from ...runtime.option_tree import OptionLayout, OptionNodes, option_tree
 from ..pack import OptionBatch, PackedBatch
 from .decoder import Qwen35, _gdn_chunks
+
+
+def _option_tiles(layout: OptionLayout, block: int, device) -> tuple[TreeTiles, TreeTiles]:
+    """One run per node: all queries in it have identical key span origins.
+    Empty cached roots contribute no tile. Final reads can reorder leaves.
+    """
+    starts = [x for lo, hi in zip(layout.cu, layout.cu[1:]) for x in range(lo, hi, block)]
+    # A decision and its first option share all span origins, even when
+    # the decision sees more instructions. Keep adjacent pairs together.
+    first = {decision: start for decision, _, _, _, start, _ in layout.groups}
+    rows = layout.read_nodes
+    reads = [i for i, node in enumerate(rows) if not i or first.get(rows[i - 1]) != layout.cu[node]]
+    offsets = torch.tensor([len(starts), *starts, layout.packed_tokens, len(reads), *reads, len(rows)],
+                           dtype=torch.int32, device=device)
+    full, last = offsets.split((len(starts) + 2, len(reads) + 2))
+    return TreeTiles(full, block), TreeTiles(last, block)
 
 
 class Qwen35Options(Qwen35):
     """Use the usual decoder for causal prefill chunks and a tree for option groups."""
 
     option_attention = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.forward_counts = {"graph": 0, "packed": 0}
 
     @staticmethod
     def option_graph_runner(*, paged):
@@ -26,7 +49,9 @@ class Qwen35Options(Qwen35):
     @with_workspace
     def forward(self, b: PackedBatch | OptionBatch, pad_to: int | None = None) -> dict:
         if not isinstance(b, OptionBatch):
-            return super().forward(b, pad_to=pad_to)
+            result = super().forward(b, pad_to=pad_to)
+            self.forward_counts["packed"] += 1
+            return result
         io = b.cache.get("state_io")
         if io is None and (b.resumes or b.marks):
             raise ValueError("causal_options needs pooled prefix state")
@@ -38,21 +63,27 @@ class Qwen35Options(Qwen35):
             pending = io.packed(b, ws if ws is not None and ws.pool is not None else None,
                                 defer_slots=graphs is not None)
         if graphs is not None and (hidden := graphs.run(self, layout, b.resumes, io, b)) is not None:
+            self.forward_counts["graph"] += 1
             if "option_head" in b.cache:
                 b.cache["option_logits"] = hidden
                 return {}
             return {FINAL: hidden}
         if pending is not None:
             io.prepare_slots(*pending)
+        kwargs = {}
+        if settings.batch_invariant and self.device.type == "cuda":
+            block = _config(self.device, self.dtype, self.config.head_dim)["BLOCK_M"]
+            kwargs["attention_tiles"] = _option_tiles(layout, block, self.device)
         if io is None:
             tree = option_tree(b.jobs, layout=layout)
-            hidden, _ = self.forward_tree(tree)
-            return {FINAL: hidden}
-        tree = option_tree(b.jobs, layout=layout, page_offsets=getattr(io, "option_pages", ()),
-                           page_size=io.pool.rows)
-        hidden, saved = self.forward_tree(tree, resumes={j: (e, n) for j, e, n in b.resumes},
-                                          save_nodes=[j for j, _ in io.marks], state_io=io)
-        b.saved.update(saved)
+            hidden, _ = self.forward_tree(tree, **kwargs)
+        else:
+            tree = option_tree(b.jobs, layout=layout, page_offsets=getattr(io, "option_pages", ()),
+                               page_size=io.pool.rows)
+            hidden, saved = self.forward_tree(tree, resumes={j: (e, n) for j, e, n in b.resumes},
+                                              save_nodes=[j for j, _ in io.marks], state_io=io, **kwargs)
+            b.saved.update(saved)
+        self.forward_counts["packed"] += 1
         return {FINAL: hidden}
 
     @staticmethod

@@ -92,6 +92,11 @@ ends of the server share these limits. A batch body reserves space for all of it
 returns HTTP 429 if there is insufficient space. `/stats` reports `running_requests` and `queued_requests`
 when these limits are enabled.
 
+On a single CUDA GPU, Zev captures graphs up to 8192 live tokens per micro-batch by default.
+Use `flide serve --cuda-graph-max-tokens 4096` or `Engine(..., capture=4096)` to change the limit.
+The batch budget and available memory can limit coverage further. Batches without a matching graph
+run eagerly. Use `--no-cuda-graphs` to disable capture.
+
 `--max-batch-tokens` sets both the online round limit and the engine micro-batch budget.
 `--budget` alone keeps upstream round sizing. Without either option Flide uses the upstream device defaults. A larger individual plan is still
 allowed and runs in its own round. On HTTP disconnect, pending work is cancelled. GPU work already submitted

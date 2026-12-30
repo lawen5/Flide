@@ -156,9 +156,9 @@ CUDA Qwen3.5 每张卡的计算工作区和 KV/State 块共用一份预算。引
 - 新增 token 数等于已录制的长度。候选长度为 1、2、4、8、16、32、64、128，受录图上限、微批预算、模型和请求长度上限约束。每种长度的输入列偏移固定，无需补齐或重排。
 - 前缀长度不参与选图。每次回放刷新输入、页表、GDN 块号及读取位置，图内按本次请求重新计算注意力范围。缺图时仍可用普通前向复用已命中的 KV 和状态。在线请求不会触发新图录制。
 
-启动时用一个临时物理块和独立工作区对最大两档做抽样，随后释放临时图。优先保留手动设置的 `--session-cache-gb`。剩余显存按计划顺序逐档预留，遇到放不下的档位就停止。若第一档就放不下，或自动规划扣除预留后无法运行最小请求，则跳过命中图。正式录制时若超额，丢弃整组命中图。预估与实际值可能受同卡其他进程影响，启动录图过程中仍有瞬时显存峰值。可用 `--no-cuda-graphs` 关闭录图。
+启动时用一个临时物理块和独立工作区对最大两档做抽样，随后释放临时图。优先保留手动设置的 `--session-cache-gb`。剩余显存按计划顺序逐档预留，遇到放不下的档位就停止。若第一档就放不下，或自动规划扣除预留后无法运行最小请求，则跳过命中图。正式录制时以设备空闲显存为准，超过预估仍可保留。空间不足或单卡录图发生显存分配失败时，停止后续录制。若空闲显存低于前向峰值与安全余量之和，则从最近录制的图开始逐张释放并复测。未录到的规格走普通前向。预估与实际值可能受同卡其他进程影响，启动录图过程中仍有瞬时显存峰值。可用 `--no-cuda-graphs` 关闭录图。
 
-查看 `/stats` 的 `memory.pool_profile.hit_graph_budget_bytes` 了解命中图预留。实际录图数量和回放次数见 `cuda_graphs.hit_graphs`、`hit_replays`。同组的 `hit_graph_used_bytes`、`hit_graph_peak_capture_bytes`、`hit_graph_budget_skips` 和 `hit_graph_capture_failures` 分别记录正式录图占用估算、最大单次增量、预算跳过的形状数和录制失败次数。
+查看 `/stats` 的 `memory.pool_profile.hit_graph_budget_bytes` 了解命中图预留。实际录图数量和回放次数见 `cuda_graphs.hit_graphs`、`hit_replays`。同组的 `hit_graph_used_bytes`、`hit_graph_peak_capture_bytes`、`hit_graph_budget_skips` 和 `hit_graph_capture_failures` 分别记录正式录图实测增量、最大单次增量、预算跳过的形状数和录制失败次数。`hit_graph_budget_delta_bytes` 为实测增量减去选中规格的预估占用。
 
 ## 查看统一池使用率和前缀命中率
 

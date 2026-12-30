@@ -154,6 +154,7 @@ def test_only_zev_selects_option_decoder(zev, monkeypatch, tmp_path):
     # A causal prefill chunk still uses the original packed forward.
     monkeypatch.setattr(base, "forward", lambda self, b, pad_to=None: (b, pad_to))
     assert special.forward("chunk", pad_to=32) == ("chunk", 32)
+    assert special.forward_counts == {"packed": 1, "graph": 0}
 
 
 def test_decoder_uses_tree_parent_slots_and_conv_history(zev):
@@ -170,7 +171,7 @@ def test_decoder_uses_tree_parent_slots_and_conv_history(zev):
         assert layout["src"][:, -1].tolist() == [1, 0, -1]
         return torch.tensor(tree.branch_read_pos[0]), {}
 
-    bb = SimpleNamespace(forward_tree=forward_tree)
+    bb = SimpleNamespace(forward_tree=forward_tree, forward_counts=dict(graph=0, packed=0))
     got = Qwen35Options.forward(bb, batch)[None]
     assert len(got) == 5 and got[0] == batch.n_tokens - 1
 
@@ -204,14 +205,17 @@ def test_engine_collects_interleaved_groups_after_shortest_first(zev):
 
 
 @pytest.fixture
-def option_interpreter(monkeypatch):
+def option_interpreter(monkeypatch, isolated_triton_core):
     pytest.importorskip("triton")
     from triton.runtime.interpreter import InterpretedFunction
     from flide.backbones.qwen35 import option_graphs
+    from flide.kernels import option_inputs
 
-    fn = option_graphs.expand_options
-    if not isinstance(fn, InterpretedFunction):
-        monkeypatch.setattr(option_graphs, "expand_options", InterpretedFunction(fn.fn))
+    for module, name in ((option_inputs.tl, "sum"), (option_inputs.tl, "cumsum"),
+                         (option_graphs, "expand_options"), (option_graphs, "compact_chunks")):
+        fn = getattr(module, name)
+        if not isinstance(fn, InterpretedFunction):
+            monkeypatch.setattr(module, name, InterpretedFunction(fn.fn))
 
 
 @pytest.fixture
@@ -297,7 +301,8 @@ def test_graph_replay_refreshes_mixed_roots_and_conv_offsets(zev, option_interpr
     p.prefix = list(range(20))
     job = schedule([p], 512)[0].pieces[0].job
     # Two requests share a shape while the first one's cache pages change.
-    t = max(32, 1 << (2 * (job.tokens - len(p.prefix)) + 2).bit_length())
+    branches = 2 * (job.tokens - len(p.prefix))
+    t = max(32, 1 << branches.bit_length())
     static = OptionInputs(ws, t, True, slots=4, read_limit=8)
     out = torch.zeros(8, dtype=torch.long)
 
@@ -311,7 +316,7 @@ def test_graph_replay_refreshes_mixed_roots_and_conv_offsets(zev, option_interpr
         pages = (start + pool.rows - 1) // pool.rows
         mark = PrefixCheckpoint(pool, start, None, tuple(range(block, block + 2 + pages)))
         entry = Entry([1] * start, {start: mark}, {})
-        cold = replace(job, prefix=[2] * (1 + len(seen)))
+        cold = replace(job, prefix=[2] * (t - branches))
         hit = replace(job, prefix=entry.tokens, start=start, resume=entry)
         batch = pack([hit, cold], "cpu", indexed_context=True)
         io = GatedDeltaIO(pool, [mark], {})
@@ -325,7 +330,8 @@ def test_graph_replay_refreshes_mixed_roots_and_conv_offsets(zev, option_interpr
         assert static.io.mapping[:, 0].tolist() == [block, block + 1]
         assert static.io.block_table.data_ptr() == io.block_table.data_ptr()
         assert static.io.block_table.nbytes == ws.index_capacity
-        assert static.layout["level_bounds"].tolist() == [0, 2, 4, len(tree.nodes) + 1]
+        assert static.layout["level_bounds"].tolist() == [0, 2, 4, len(tree.nodes)]
+        assert_chunks(static, batch.layout.cu)
         assert static.layout["h0"][:4].tolist() == [0, -1, 0, 1]
         assert static.layout["cu"][:3].tolist() == [0, 0, len(cold.prefix)]
         assert static.src[:, len(cold.prefix)].tolist() == [t + 3, t + 2, t + 1]
@@ -333,8 +339,7 @@ def test_graph_replay_refreshes_mixed_roots_and_conv_offsets(zev, option_interpr
         assert not static.ranges[8:].any()
         assert not static.ranges[:2, tree.branch_read_pos[1]].any()
         assert static.positions[len(cold.prefix)] == start
-        assert not static.ids[tree.n_tokens:].any()
-        assert (static.src[:, tree.n_tokens:] == -1).all()
+        assert tree.n_tokens == t
         io.marks = {(0, start): (mark, 0)}
         assert graphs.run(bb, batch.layout, batch.resumes, io) is None
     assert graphs.replays == 2
@@ -358,11 +363,13 @@ def test_engine_scores_each_decision_once(zev, option_interpreter):
     engine.prefill_chunk, engine.budget = 0, 512
     pool = SimpleNamespace(device=torch.device("cpu"), rows=4, workspace_blocks=0, block_bytes=256)
     ws = LayerWorkspace("cpu", 131072, pool, ((96, 32, 0),), packed_inputs=True, input_tokens=512)
-    bb = engine.backbone = SimpleNamespace(option_attention=True, device=pool.device, layer_workspace=ws)
+    bb = engine.backbone = SimpleNamespace(option_attention=True, device=pool.device, layer_workspace=ws,
+                                           forward_counts=dict(graph=0, packed=0))
     engine.heads = zev.load_heads(bb)
     head = engine.heads["pointer"]
     bb.forward = lambda batch, **kw: Qwen35Options.forward(bb, batch)
     t = max(32, 1 << (plan.tokens - 1).bit_length())
+    plan.prefix.extend([1] * (t - plan.tokens))
     rows = torch.randn(t, 7)
     bb.forward_tree = lambda tree: (rows[sum(tree.branch_read_pos, [])], {})
     eager, _ = engine.run_plans([plan])
@@ -375,10 +382,24 @@ def test_engine_scores_each_decision_once(zev, option_interpreter):
         inputs.expand()
         out.copy_(head.score_options(rows[inputs.reads], inputs.decisions))
 
+    assert bb.forward_counts == {"packed": 1, "graph": 0}
+    before = engine._inside_counts()
+    assert engine._run_one(plan)[1] == "packed"  # no capture
     graphs.graphs[t, 8] = SimpleNamespace(replay=replay), inputs, out, ws
-    scored, _ = engine.run_plans([plan])
-    assert graphs.replays == 1
-    for actual, ref in zip(scored[0], eager[0], strict=True):
+    scored, path = engine._run_one(plan)
+    assert path == "graph" and graphs.replays == 1
+    assert engine._inside_path(before) == "packed"  # mixed execution
+    assert engine._run_one(plan)[1] == "graph"
+    assert bb.forward_counts == {"packed": 2, "graph": 2}
+    # A one-token shortfall can reuse this bucket.
+    shorter = replace(plan, prefix=plan.prefix[:-1])
+    assert shorter.tokens == t - 1 and engine._run_one(shorter)[1] == "graph"
+    # Same token count, but nine reads require a larger capture.
+    wide = zev.plan(request(q=dict(type="choice", instructions="q", criteria={str(i): "" for i in range(8)})))
+    wide.prefix.extend([1] * (t - wide.tokens))
+    assert wide.tokens == t and engine._run_one(wide)[1] == "packed"
+    assert bb.forward_counts == {"packed": 3, "graph": 3}
+    for actual, ref in zip(scored, eager[0], strict=True):
         assert len(actual[0][0]) == 1
         torch.testing.assert_close(torch.tensor(actual), torch.tensor(ref))
 
@@ -406,7 +427,7 @@ def test_option_checkpoints_and_borrowed_scores(zev, option_interpreter, monkeyp
     head = zev.load_heads(pool)["pointer"]
     static = OptionInputs(ws, 32, True, 6, head, 8)
     graphs = OptionGraphs(paged=True)
-    bb = SimpleNamespace(layer_workspace=ws, option_graphs=graphs)
+    bb = SimpleNamespace(layer_workspace=ws, option_graphs=graphs, forward_counts=dict(graph=0, packed=0))
     buffers = static.host.data_ptr()
     hidden = torch.arange(32 * 7).view(32, 7).float() / 100
     out = torch.empty(8, 1)
@@ -422,8 +443,10 @@ def test_option_checkpoints_and_borrowed_scores(zev, option_interpreter, monkeyp
     extended.shared_blocks = 1
     fresh = PrefixCheckpoint(pool, 2, None, (9, 10, 11))
     job = Job([1, 1], [[2, 3, 4]], [(Read("pointer", positions=(-1, -2)),)], option_groups=(((1, 1),),))
-    jobs = [replace(job, prefix=[1]*7, start=5, resume=entry, marks=(7,)),
-            replace(job, prefix=[1]*5, start=5, resume=entry), replace(job, marks=(2,))]
+    # Four live prefix tokens and 28 branch tokens fill the 32-token capture.
+    hit = replace(job, prefix=entry.tokens, start=5, resume=entry,
+                  suffixes=[[2] * 20 + [3, 4]], option_groups=(((20, 1),),))
+    jobs = [replace(job, prefix=[1]*7, start=5, resume=entry, marks=(7,)), hit, replace(job, marks=(2,))]
     batch = pack(jobs, "cpu", indexed_context=True)
     io = GatedDeltaIO(pool, [saved], {(2, 2): (fresh, 0), (0, 7): (extended, 0)})
     batch.cache.update(state_io=io, option_head=head)
@@ -498,6 +521,44 @@ def test_graph_cold_input_and_shape_fallback(zev, paged, option_interpreter):
     assert OptionGraphs(paged=paged).run(Qwen35Options, option_layout([job]), [], None) is None
 
 
+@pytest.mark.parametrize("capacity", [32, 40, 64, 128, 160, 256])
+def test_graph_root_load_bounds(capacity, option_interpreter, monkeypatch):
+    from triton.runtime.interpreter import _interpreter
+    from flide.backbones.pack import Job
+    from flide.backbones.qwen35.option_graphs import OptionInputs
+
+    pool = SimpleNamespace(device=torch.device("cpu"), rows=8, layers={0: 0})
+    ws = SimpleNamespace(pool=pool, indices=torch.zeros(16, dtype=torch.int32))
+    inputs = OptionInputs(ws, capacity, True, slots=2, read_limit=8)
+    # STARTS and BASE are views into a larger allocation. Bad loads in inactive
+    # lanes can read the next column without changing any visible output.
+    load = _interpreter.load
+    columns = {inputs.starts.data_ptr(), inputs.base.data_ptr()}
+    seen = set()
+
+    def checked_load(ptrs, mask, *args):
+        first = int(ptrs.flat[0])
+        if first in columns and mask.any():
+            seen.add(first)
+            assert (ptrs[mask] == first).all()  # only root zero exists
+        return load(ptrs, mask, *args)
+
+    monkeypatch.setattr(_interpreter, "load", checked_load)
+    for n in (capacity - 1, capacity, capacity // 2 + 1):
+        job = Job([1] * (n - 3), [[2, 3, 4]], [(Read(None, positions=(-1, -2)),)],
+                  option_groups=(((1, 1),),))
+        tree = option_tree([job])
+        assert inputs.stage(option_layout([job]), [], None) == 2
+        seen.clear()
+        inputs.expand()
+        assert seen == columns
+        assert inputs.positions[:n].tolist() == tree.positions.tolist()
+        assert torch.equal(inputs.ranges[2:8, :n], torch.from_numpy(tree.key_ranges))
+        assert inputs.reads[:2].tolist() == tree.branch_read_pos[0]
+        assert (inputs.src[:, n:] == -1).all()
+        assert_chunks(inputs, tree.nodes.cu.tolist())
+
+
 def test_graph_read_capacity_is_independent_of_prefix_length(option_interpreter, monkeypatch):
     from flide.backbones.pack import Job, OptionBatch
     from flide.backbones.qwen35 import options
@@ -514,11 +575,22 @@ def test_graph_read_capacity_is_independent_of_prefix_length(option_interpreter,
     ws = LayerWorkspace("cpu", 1 << 20, pool, ((96, 32, 0),))
     graphs = OptionGraphs(paged=False)
     inputs = OptionInputs(ws, 4096, False, 2, read_limit=8)
-    bb = SimpleNamespace(layer_workspace=ws, option_graphs=graphs)
+    bb = SimpleNamespace(layer_workspace=ws, option_graphs=graphs, forward_counts=dict(graph=0, packed=0))
     graphs.graphs[4096, 8] = SimpleNamespace(replay=inputs.expand), inputs, inputs.reads, ws
+    # A missing 2304 graph must not send 2064 tokens to the 4096 graph.
+    shorter = replace(job, prefix=job.prefix[:2058])
+    assert shorter.tokens == 2064
+    assert graphs.run(bb, option_layout([shorter]), [], None) is None
+    assert graphs.replays == 0
+    padded = OptionInputs(ws, 2304, False, 2, read_limit=8)
+    graphs.graphs[2304, 8] = SimpleNamespace(replay=padded.expand), padded, padded.reads, ws
+    assert graphs.run(bb, option_layout([shorter]), [], None).tolist() == [2063, 2062, 2059, 2061, 2060]
+    assert graphs.replays == 1
+    assert graphs.run(bb, option_layout([replace(job, prefix=job.prefix + [1])]), [], None) is None
     monkeypatch.setattr(options, "option_tree", lambda *a, **kw: pytest.fail("rebuilt the eager tree"))
     result = options.Qwen35Options.forward(bb, batch)[None]
     assert result.tolist() == [4095, 4094, 4091, 4093, 4092]
+    assert bb.forward_counts == {"packed": 0, "graph": 1}
     assert inputs.reads.numel() == inputs.decisions.numel() == 8
     assert inputs.decisions.tolist() == [0] * 8
     assert inputs.positions[-5:].tolist() == [4091] * 4 + [4092]
@@ -561,6 +633,18 @@ def test_graph_read_groups_and_boundary_history(zev, option_interpreter, pointer
     assert small.tasks is None and small.stage(batch.layout, [], None) == 0
 
 
+def assert_chunks(inputs, cu):
+    from flide.backbones.qwen35.decoder import _gdn_chunks
+    import numpy as np
+
+    if cu[-1] < inputs.length:
+        cu = [*cu, inputs.length]
+    expected = _gdn_chunks(np.asarray(cu), "cpu")
+    count = int(inputs.chunks[0, 0])
+    assert count == len(expected)
+    torch.testing.assert_close(inputs.chunks[1:count + 1], expected)
+
+
 def test_graph_node_counts_follow_workspace_and_tokens(option_interpreter):
     pytest.importorskip("triton")
     from flide.backbones.pack import Job
@@ -580,52 +664,65 @@ def test_graph_node_counts_follow_workspace_and_tokens(option_interpreter):
     assert layout["cu"][1:111].tolist() == [node.stream_hi for node in tree.nodes]
     inputs.expand()
     assert inputs.reads[:85].tolist() == sum(tree.branch_read_pos, [])
+    assert_chunks(inputs, tree.nodes.cu.tolist())
     # Reusing this graph for a single job must reset all live boundaries.
     small = option_layout([job])
     assert inputs.stage(small, [], None) == 17
     assert layout["level_bounds"].tolist() == [0, 1, 5, 23]
     inputs.expand()
-    chunks = layout["chunks"]
-    assert chunks[chunks[:, 0] != inputs.count - 1].tolist() == [[i, 0] for i in range(23)] + [[22, 1]]
+    assert_chunks(inputs, small.cu)
+
+
+@pytest.fixture
+def isolated_triton_core():
+    # Nested interpreter calls (e.g. tl.zeros) can leave language.core
+    # pointing at CPU implementations when CUDA JIT tests follow them.
+    from unittest.mock import patch
+
+    core = pytest.importorskip("triton.language.core")
+    with patch.dict(vars(core)):
+        yield
 
 
 @pytest.mark.parametrize("cached", [True, False])
-def test_compact_tree_recurrence_matches_separate_levels(cached, monkeypatch):
-    """Run Triton on CPU, including an empty resumed root and a grid smaller than the leaf count."""
+@pytest.mark.parametrize("width", [32, 64])
+def test_compact_tree_recurrence_matches_separate_levels(cached, width, monkeypatch, isolated_triton_core):
+    """Cover empty hits, split root columns, short/long children and a grid smaller than the leaf count."""
     pytest.importorskip("triton")
     from triton.runtime.interpreter import InterpretedFunction
     from flide.kernels import gdn
 
     for module, name in ((gdn.tl, "cdiv"), (gdn.tl, "zeros"), (gdn, "_slot_x"),
-                         (gdn, "_pooled_xo"), (gdn, "_tree_xo")):
+                         (gdn, "_pooled_xo"), (gdn, "_tree_slot"), (gdn, "_tree_xo")):
         fn = getattr(module, name)
         if not isinstance(fn, InterpretedFunction):
             monkeypatch.setattr(module, name, InterpretedFunction(fn.fn))
 
     rng = torch.Generator().manual_seed(42)
-    q, k = torch.randn(2, 12, 1, 64, generator=rng).half() / 8
-    v = torch.randn(12, 2, 32, generator=rng).half()
-    args = (q, k, v, torch.eye(64).repeat(1, 2, 1)[:12].half(), torch.rand(12, 2, generator=rng),
-            torch.randn(12, 2, generator=rng) * .1)
-    cu = torch.tensor([0, 0 if cached else 2, 4, 5, 7, 9, 10, 12])
+    q, k = torch.randn(2, 42, 1, 64, generator=rng).half() / 8
+    v = torch.randn(42, 2, width, generator=rng).half()
+    args = (q, k, v, torch.eye(64).repeat(1, 2, 1)[:42].half(), torch.rand(42, 2, generator=rng),
+            torch.randn(42, 2, generator=rng) * .1)
+    cu = torch.tensor([0, 0 if cached else 2, 4, 20, 37, 38, 40, 42])
     bounds = torch.tensor([0, 2, 4, 7], dtype=torch.int32)
     parents = torch.tensor([0, -1, 0, 1, 2, 3, 0], dtype=torch.int32)
-    state = torch.randn(3, 2, 64, 32, generator=rng) if cached else None
+    state = torch.randn(3, 2, 64, width, generator=rng) if cached else None
     expected, actual = torch.zeros_like(v), torch.zeros_like(v)
-    reference, ht = torch.zeros(2, 4, 2, 64, 32)
-    dims = (1, 2, 64, 32, 64, 32)
-    target = torch.full((3, 2, 64, 32), -1.)
+    reference, ht = torch.zeros(2, 4, 2, 64, width)
+    dims = (1, 2, 64, width, 64, 32)
+    target = torch.full((3, 2, 64, width), -1.)
     dest = torch.tensor([-1, 0], dtype=torch.int32)
     for level in range(3):
         start, end = bounds[level:level + 2].tolist()
         table = torch.tensor([2], dtype=torch.int32) if cached and level == 0 else None
-        gdn._pooled_xo[(1, (end-start)*2)](
+        gdn._pooled_xo[(width // 32, (end-start)*2)](
             *args, expected, reference if level else state, parents[start:end],
             reference[start:end] if level < 2 else None, cu[start:end+1], .125,
             None, None, table, None, ht.stride(0), 0, None, *dims)
-        gdn._tree_xo[(3, 1)](*args, actual, ht if level else state, parents, ht if level < 2 else None,
+        grid = (9 if level == 0 else 3, width // 32)
+        gdn._tree_xo[grid](*args, actual, ht if level else state, parents, ht if level < 2 else None,
                              cu, bounds[level:], .125, table, ht.stride(0), *dims,
-                             target if not level else None, dest if not level else None, target.stride(0))
+                             target if not level else None, dest if not level else None, target.stride(0), ROOT=level == 0)
     slot = 2 if cached else 0
     torch.testing.assert_close(target[slot], ht[1])
     assert (target[1] == -1).all()
@@ -633,6 +730,77 @@ def test_compact_tree_recurrence_matches_separate_levels(cached, monkeypatch):
     torch.testing.assert_close(ht, reference, atol=0, rtol=0)
     if cached:
         torch.testing.assert_close(ht[0], state[2])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph replay")
+def test_gdn_graph_reuses_chunk_table_across_tree_shapes():
+    """Change both the number of live chunks and the level boundaries at replay."""
+    import numpy as np
+    from flide.backbones.qwen35.decoder import _gdn_chunks
+    from flide.kernels import gdn
+    from flide.kernels.option_inputs import compact_chunks
+
+    t = 512
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(37)
+
+    def rand(*shape, dtype=torch.float16):
+        return torch.randn(*shape, device=device, dtype=dtype, generator=rng) * .02
+
+    args = (*rand(2, 1, t, 4, 128), rand(1, t, 8, 128), rand(1, t, 8),
+            rand(1, t, 8, dtype=torch.float32).sigmoid(), rand(8, dtype=torch.float32) - 3, rand(8))
+    state = rand(1, 8, 128, 128, dtype=torch.float32)
+    nodes, parents = torch.zeros(2, t, device=device, dtype=torch.int32)
+    bounds = torch.empty(4, device=device, dtype=torch.int32)
+    cu = torch.empty(t + 1, device=device, dtype=torch.long)
+    chunks = torch.empty(t + 1, 2, device=device, dtype=torch.long)
+
+    def forward():
+        compact_chunks[(1,)](nodes, cu, chunks, t, t)
+        return gdn.flat(*args, cu, chunks, (4,), parents, resume=state, indexed=True, level_bounds=bounds)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        for i, (sizes, internal) in enumerate((([1] * t, 2), ([0, 16, 17, 65, 414], 4), ([129, 64, 319], 2))):
+            offsets = np.cumsum([0, *sizes])
+            pairs = _gdn_chunks(offsets, device)
+            n = len(sizes)
+            cu[:n + 1].copy_(torch.from_numpy(offsets))
+            bounds.copy_(torch.tensor([0, 1, internal, n]))
+            parents[1:internal] = 0
+            parents[internal:n] = internal - 1
+            nodes.fill_(-1)
+            nodes[cu[pairs[:, 0]] + 64 * pairs[:, 1]] = pairs[:, 0].int()
+            expected, states = gdn.flat(*args, cu[:n + 1], pairs, (1, internal - 1), parents[1:n],
+                                        resume=state, resume_idx=parents[:1], indexed=True)
+            if i == 0:
+                forward()
+                with torch.cuda.graph(graph, stream=stream):
+                    output, ht = forward()
+            graph.replay()
+            assert int(chunks[0, 0]) == len(pairs)
+            assert torch.equal(chunks[1:len(pairs) + 1], pairs)
+            assert torch.equal(output, expected)
+            assert torch.equal(ht[:internal], states)
+
+
+@pytest.mark.parametrize("limit,largest,count", [
+    (31, None, 0), (4096, 4096, 110), (8191, 7936, 170), (8192, 8192, 174), (16384, 16384, 302),
+])
+def test_option_graph_grid_is_local_and_respects_limit(limit, largest, count):
+    pytest.importorskip("triton")
+    from flide.backbones.qwen35.option_graphs import OptionGraphs
+
+    graphs = OptionGraphs(paged=False)
+    lengths = graphs._capture_lengths(limit)
+    shapes = graphs._shapes(lengths)
+    assert len(shapes) == len(set(shapes)) == count
+    assert max(lengths, default=None) == largest
+    assert all(r <= t <= limit for t, r in shapes)
+    assert graphs.run(None, SimpleNamespace(packed_tokens=limit + 1), [], None) is None
+    assert OptionGraphs(paged=True).lengths[0] == OptionGraphs.default_capture == 8192
 
 
 def test_option_graph_startup_binds_final_pool_only(monkeypatch, zev, option_interpreter):
@@ -674,7 +842,7 @@ def test_option_graph_startup_binds_final_pool_only(monkeypatch, zev, option_int
     seen.clear()
     graphs.max_levels = 48
     graphs.bind(bb)
-    assert sorted(graphs.graphs) == [(32, 8), (32, 32), (64, 8), (64, 64)]
+    assert sorted(graphs.graphs) == [(n, r) for n in (32, 40, 48, 56, 64) for r in (8, n)]
     assert graphs.graphs[64, 8][2].shape == (8, 1)
     assert graphs.graphs[32, 32][2].shape == (32, 1)
     assert graphs.graphs[32, 32][1].slots == 32
@@ -683,7 +851,19 @@ def test_option_graph_startup_binds_final_pool_only(monkeypatch, zev, option_int
     assert graphs.graphs[64, 64][1].io.block_table.data_ptr() == ws.indices.data_ptr()
     assert seen and all(p is pool for p in seen)
     stats = diagnostics(SimpleNamespace(backbone=bb, option_graphs=graphs))["cuda_graphs"]
-    assert stats["option_graphs"] == 4 and stats["option_replays"] == 0
+    assert stats["option_graphs"] == 10 and stats["option_replays"] == 0
+    assert stats["option_graph_budget_delta_bytes"] == graphs.used_bytes - graphs.budget_bytes
+
+
+def _zev_graph_plan(eng, word, prefix_tokens):
+    # Keep the live suffix at 64 tokens so a full prefix hit can also replay.
+    questions = dict(a=candidate("A"), b=candidate("longer B"))
+    state = word * (prefix_tokens - 1)
+    p = eng.format.plan(SystemOneRequest(state=state, questions=questions))
+    questions["a"]["instructions"]["candidate_passage"] += " blue" * (64 - (p.tokens - len(p.prefix)))
+    p = eng.format.plan(SystemOneRequest(state=state, questions=questions))
+    assert len(p.prefix) == prefix_tokens and p.tokens == prefix_tokens + 64
+    return p
 
 
 @pytest.mark.skipif(not os.getenv("FLIDE_TEST_ZEV") or not torch.cuda.is_available(),
@@ -697,9 +877,7 @@ def test_zev_paged_cuda_graph_matches_eager():
     graphs = eng.option_graphs
     assert graphs.graphs
     for state in (" red", " blue"):
-        req = SystemOneRequest(state=state * 192, questions=dict(a=candidate("A"), b=candidate("longer B")))
-        p = eng.format.plan(req)
-        assert len(p.prefix) >= 128
+        p = _zev_graph_plan(eng, state, 192)
         before = graphs.replays
         cold, _ = eng.run_plans([p])
         assert graphs.replays == before + 1
@@ -712,6 +890,149 @@ def test_zev_paged_cuda_graph_matches_eager():
         for reference in (cold, eager):
             torch.testing.assert_close(torch.tensor(hit), torch.tensor(reference), atol=.03, rtol=.03)
     eng.memory_manager.check_invariants()
+
+
+@pytest.mark.parametrize("block", [32, 64, 128])
+@pytest.mark.parametrize("capacity", [512, 640])
+def test_graph_compacts_option_tiles(block, capacity, option_interpreter, monkeypatch, isolated_triton_core):
+    from triton.runtime.interpreter import InterpretedFunction
+    from flide.backbones.pack import Job
+    from flide.backbones.qwen35 import option_graphs
+    from flide.backbones.qwen35.options import _option_tiles
+
+    fn = option_graphs.compact_tiles
+    if not isinstance(fn, InterpretedFunction):
+        monkeypatch.setattr(option_graphs, "compact_tiles", InterpretedFunction(fn.fn))
+
+    ws = SimpleNamespace(pool=SimpleNamespace(device="cpu", rows=8))
+    inputs = option_graphs.OptionInputs(ws, capacity, False, 8, read_limit=512, tile_size=block)
+    # Reuse the same buffers for exact fits, multi-block padding and empty roots.
+    for size, copies, positions, group in (
+        (243, 2, (-1, -7, -2), ((2, 5, 5),)),
+        (0, 1, (-1, -2, -7), ((2, 5, 5),)),  # reordered reads
+        (129, 3, (-1, -7, -2), ((2, 5, 5),)),
+        (80, 2, (-1, -8, -2), ((1, 5), (1, 5))),  # shared decision
+    ):
+        job = Job([1] * size, [[2] * 13], [(Read(None, positions=positions),)], option_groups=(group,))
+        layout = option_layout([job] * copies)
+        assert inputs.stage(layout, [], None) == 3 * copies
+        inputs.expand()
+        assert_chunks(inputs, layout.cu)
+        tree = option_tree(layout.jobs, layout=layout)
+        reads = [row for group_rows in tree.branch_read_pos for row in group_rows]
+        for eager, graph, ranges, limit in zip(
+            _option_tiles(layout, block, "cpu"), inputs.layout["attention_tiles"],
+            (tree.key_ranges, tree.key_ranges[:, reads]), (capacity, inputs.read_limit), strict=True,
+        ):
+            assert graph.persistent and not eager.persistent
+            n = ranges.shape[1]
+            offsets = graph.offsets[1:2 + int(graph.offsets[0])]
+            expected = eager.offsets[1:-1].tolist() + [*range(n, limit, block), limit]
+            assert offsets.tolist() == expected
+            assert 0 < offsets.diff().min() <= offsets.diff().max() <= block
+            for lo, hi in zip(expected, expected[1:]):
+                if lo < n:
+                    origins = ranges[::2, lo:hi]
+                    assert (origins == origins[:, :1]).all()
+        # Reordered reads put the second option after the decision.
+        assert int(inputs.read_tiles[2]) == (1 if positions[1] == -2 else 2)
+
+
+@pytest.mark.parametrize("mode", ["candidate", "compact", "persistent"])
+def test_invariant_tree_attention_rebases_key_blocks(monkeypatch, isolated_triton_core, mode):
+    """The leading 23 unrelated keys must not move the 104-key request's reductions."""
+    pytest.importorskip("triton")
+    from triton.runtime.interpreter import InterpretedFunction
+    from flide.kernels import attention_tree as tree
+
+    for module, names in (
+        (tree.tl, ("zeros", "min", "max", "sum")),
+        (tree, ("_attend_source", "_attend_full", "_attend_span_live", "_attention_tree_tiled",
+                "_attention_tree_persistent")),
+    ):
+        for name in names:
+            fn = getattr(module, name)
+            if not isinstance(fn, InterpretedFunction):
+                monkeypatch.setattr(module, name, InterpretedFunction(fn.fn))
+
+    rng = torch.Generator().manual_seed(83)
+    d = 256
+    q = torch.randn(3, 1, d, generator=rng).half()
+    k, v = torch.randn(2, 104, 1, d, generator=rng).half()
+
+    def run(prefix):
+        queries = torch.cat([q, q]) if prefix else q
+        keys, values = (F.pad(x, (0, 0, 0, 0, prefix, 0)) for x in (k, v))
+        n = len(queries)
+        ranges = torch.zeros(10, n, dtype=torch.int32)
+        ranges[1, :-3] = prefix
+        ranges[0, -3:] = prefix
+        ranges[1, -3:] = prefix + torch.tensor([100, 102, 104])
+        out = torch.full_like(queries, float("nan"))
+        kernel, blocks, tiles = tree._attention_tree_tiled, n, None
+        if mode != "candidate":
+            blocks = n // 3
+            tiles = torch.tensor([blocks, *range(0, n + 1, 3)], dtype=torch.int32)
+        if mode == "persistent":
+            kernel, blocks = tree._attention_tree_persistent, 1
+            tiles = F.pad(tiles, (0, 8), value=-1)  # stale capacity must be ignored
+        kernel[(blocks, 1)](
+            queries, keys, values, keys, values, torch.zeros(1, dtype=torch.int32), ranges, out,
+            1.4426950408889634 / d**.5, n, 0, 0, *queries.stride()[:2], *keys.stride()[:2],
+            *values.stride()[:2], 0, d, d, 0, d, d, *out.stride()[:2],
+            G=1, D=d, PAGE_SIZE=64, BLOCK_M=128, BLOCK_N=64,
+            SPAN0_PAGED=False, HAS_SPAN3=True, HAS_SPAN4=True, INVARIANT=True, TILES=tiles)
+        assert out.isfinite().all()
+        return out[-3:]
+
+    torch.testing.assert_close(run(23), run(0), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not os.getenv("FLIDE_TEST_ZEV") or not torch.cuda.is_available(),
+                    reason="requires CUDA and a standalone Zev checkpoint")
+def test_zev_invariant_eager_and_replay(monkeypatch):
+    from flide import settings
+    from flide.runtime.engine import Engine
+
+    monkeypatch.setattr(settings, "batch_invariant", True)
+    eng = Engine(os.environ["FLIDE_TEST_ZEV"], format="zev", capture=512, budget=1024,
+                 experimental_prefix_tree=True, session_min_tokens=128, session_cache_gb=0.5,
+                 batch_invariant=True, session_mark_dtype="fp32", backbone_options={"cuda_graphs": True})
+    graphs = eng.option_graphs
+
+    red = _zev_graph_plan(eng, " red", 192)
+    blue = _zev_graph_plan(eng, " blue", 129)
+    longer = _zev_graph_plan(eng, " red", 256)
+    assert longer.prefix[:192] == red.prefix
+
+    def run(plans, cached=0, *, clear=False):
+        if clear:
+            eng.sessions.clear()
+        before = graphs.replays
+        outputs, stats = eng.run_plans(plans)
+        assert stats["micro_batches"] == 1
+        assert stats["tokens"] == sum(p.tokens for p in plans) - cached
+        # Mixed 257 and cold 449 pad to 320 and 512. Hits still use their live rows.
+        assert graphs.replays - before == int(eng.backbone.option_graphs is not None)
+        eng.memory_manager.check_invariants()
+        return [torch.tensor(o) for o in outputs]
+
+    # Compare both schedules with the independent per-row candidate path.
+    from flide.backbones.qwen35 import options
+
+    assert graphs.graphs and all(inputs.tile_size for _, inputs, _, _ in graphs.graphs.values())
+    eng.backbone.option_graphs = None
+    with monkeypatch.context() as original:
+        original.setattr(options, "_option_tiles", lambda *args: None)
+        a, b, c = [run([p], clear=True)[0] for p in (red, blue, longer)]
+    for runner in (None, graphs):
+        eng.backbone.option_graphs = runner
+        torch.testing.assert_close(run([red, blue], clear=True), [a, b], rtol=0, atol=0)
+        cached = len(red.prefix) + len(blue.prefix)
+        torch.testing.assert_close(run([blue, red], cached), [b, a], rtol=0, atol=0)
+        torch.testing.assert_close(run([red], clear=True), [a], rtol=0, atol=0)
+        torch.testing.assert_close(run([red, blue], 192), [a, b], rtol=0, atol=0)
+        torch.testing.assert_close(run([longer], 192), [c], rtol=0, atol=0)
 
 
 # SPDX-License-Identifier: Apache-2.0

@@ -23,6 +23,8 @@ class ChunkLayout:
     workspace_tokens: int
     private_blocks: int
     index_bytes: int = 0
+    workspace_levels: int = 1
+    tail_ranges: tuple[range, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

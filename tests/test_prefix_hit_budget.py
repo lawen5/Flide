@@ -44,7 +44,7 @@ def test_estimate_counts_resident_samples_once_and_replaces_discarded_probes(mon
         plan.profile(record)
 
 
-def test_discard_last_session_graph_when_estimate_is_exceeded(monkeypatch):
+def test_session_graphs_can_exceed_estimate_with_free_memory(monkeypatch):
     free = 128 * MiB
     recorded = set()
     monkeypatch.setattr(graph_plan, "_memory", lambda device: (free, 0, 0))
@@ -59,11 +59,12 @@ def test_discard_last_session_graph_when_estimate_is_exceeded(monkeypatch):
     plan.profile(capture)
     recorded.clear()
     plan.bind(capture, discard=recorded.remove)
-    assert recorded == {8, 4} and plan.skipped == 2
+    assert recorded == {8, 4, 2, 1} and plan.skipped == 0
+    assert plan.used_bytes == 20 * MiB > plan.budget_bytes
 
 
 def test_retain_transient_floor_on_real_binding(monkeypatch):
-    snapshots = iter([96, 80, 80, 76, 60, 44])
+    snapshots = iter([96, 80, 80, 76, 60, 44, 60])
     monkeypatch.setattr(graph_plan, "_memory", lambda device: (next(snapshots) * MiB, 0, 0))
     plan = GraphPlan("cpu", (8, 4))
     plan.profile(lambda _: True)
@@ -71,6 +72,37 @@ def test_retain_transient_floor_on_real_binding(monkeypatch):
     dropped = []
     plan.bind(lambda _: True, discard=dropped.append)
     assert dropped == [8] and plan.skipped == 2
+    assert plan.used_bytes == 0 and plan.peak_capture_bytes == 16 * MiB
+
+
+@pytest.mark.parametrize("delayed_release", [False, True])
+def test_only_discard_until_floor_is_restored(monkeypatch, delayed_release):
+    free = 100 * MiB
+    monkeypatch.setattr(graph_plan, "_memory", lambda device: (free, 0, 0))
+    plan = GraphPlan("cpu", (8, 4, 2, 1), retain=False)
+    plan.profile(lambda _: True)
+    plan.reserve(8 * MiB, floor=80 * MiB)
+    kept, dropped = [], []
+
+    def capture(n):
+        nonlocal free
+        kept.append(n)
+        free -= (16 if n == 2 else 3) * MiB
+        return True
+
+    def discard(n):
+        nonlocal free
+        assert kept.pop() == n
+        dropped.append(n)
+        if not delayed_release or len(dropped) == 2:
+            free += 16 * MiB
+
+    plan.bind(capture, discard=discard)
+    assert kept == ([8] if delayed_release else [8, 4])
+    assert dropped == ([2, 4] if delayed_release else [2])
+    assert plan.skipped == 4 - len(kept)
+    assert plan.used_bytes == 6 * MiB
+    assert free >= 80 * MiB
 
 
 @pytest.fixture
@@ -172,22 +204,47 @@ def test_partial_budget_keeps_only_funded_shapes(scenario):
     assert g.replays == s.eager == 1 and len(s.pools) == 5
 
 
-def test_binding_stops_at_exact_budget_without_losing_recorded_graphs(scenario):
+def test_binding_stops_before_crossing_serving_floor(scenario):
     s, g = scenario, scenario.graphs
     s.growth = 16 * MiB
+    g.graph_plan.reserve(32 * MiB, floor=s.free - 39 * MiB)
     g.bind(s.bb)
     assert g.used_bytes == g.budget_bytes == 32 * MiB
     assert tuple(g.graphs) == (8, 4) and g.budget_skips == 2
     assert len(s.pools) == 4
+    s.run(8)
+    s.run(2)
+    assert g.replays == s.eager == 1
 
 
-def test_startup_overrun_releases_all_hit_graphs(scenario):
+def test_underestimated_graphs_still_replay_with_headroom(scenario):
     s, g = scenario, scenario.graphs
     s.growth = 17 * MiB
     g.bind(s.bb)
     s.run(8)
-    assert g.budget_skips == g.graph_plan.skipped == 4 and not g.graphs and not g.used_bytes
-    assert len(s.pools) == 4 and not g.replays and s.eager == 1
+    s.run(1)
+    assert g.used_bytes == 68 * MiB and g.budget_bytes == 32 * MiB
+    assert g.budget_skips == g.graph_plan.skipped == 0
+    assert len(g.graphs) == 4 and g.replays == 2 and s.eager == 0
+
+
+def test_capture_oom_keeps_earlier_graphs_and_stops(scenario, monkeypatch):
+    s, g = scenario, scenario.graphs
+    record = g._record
+
+    def run(bb, n):
+        if n == 4:
+            s.error = torch.OutOfMemoryError
+        return record(bb, n)
+
+    monkeypatch.setattr(g, "_record", run)
+    g.bind(s.bb)
+    assert tuple(g.graphs) == (8,) and g.budget_skips == 2
+    assert g.capture_failures == 1 and g.graph_plan.failed == {4}
+    s.error = None
+    s.run(8)
+    s.run(4)
+    assert g.replays == s.eager == 1
 
 
 @pytest.mark.parametrize("error", [RuntimeError, torch.OutOfMemoryError])

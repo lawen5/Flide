@@ -36,6 +36,8 @@ def diagnostics(engine, *, memory_details: bool = False) -> dict:
         for field in ("budget_bytes", "used_bytes", "peak_capture_bytes", "budget_skips", "capture_failures"):
             if hasattr(runner, field):
                 graph_stats[kind + "_graph_" + field] = getattr(runner, field)
+        if hasattr(runner, "used_bytes") and hasattr(runner, "budget_bytes"):
+            graph_stats[kind + "_graph_budget_delta_bytes"] = runner.used_bytes - runner.budget_bytes
     workspace = getattr(backbone, "layer_workspace", None)
     if workspace is not None:
         memory["layer_workspace"] = workspace.stats()

@@ -1,5 +1,6 @@
 """Local shard addressing and rank negotiation without a multi-GPU requirement."""
 from contextlib import ExitStack
+from dataclasses import replace
 import multiprocessing as mp
 import pickle
 from types import SimpleNamespace
@@ -91,6 +92,43 @@ def test_grouped_worker_forwards_local_kv_by_page_id():
     other.saved[0]["kv"].write(1, *other.resumes[0][1].kv[1])
     assert dst[1][0].eq(0).all()
     assert other.saved[0]["kv"][1][0].eq(9).all()
+
+
+def test_option_worker_restores_mixed_roots_on_local_shard():
+    spec = _layout(True)
+    primary, replica = [BlockPool(spec, HybridMemoryManager(_budget(spec)), None) for _ in range(2)]
+    ws = replica.make_workspace(spec)
+    with ExitStack() as active:
+        with primary.prepare([(0, 5)], {}, active, required=True) as saved:
+            mark = saved.marks[0, 5][0]
+        entry = Entry((), {5: mark}, {})
+        job = Job([1] * 7, [[2, 3, 4]], [(Read("pointer", positions=(-1, -2)),)],
+                  option_groups=(((1, 1),),))
+        # An extension and an exact hit share the same source. The cold root saves independently.
+        jobs = [replace(job, start=5, resume=entry, marks=(7,)),
+                replace(job, start=5, prefix=[1] * 5, resume=entry), replace(job, marks=(7,))]
+        batch = pack(jobs, "cpu", indexed_context=True)
+        with primary.prepare([(0, 7), (2, 7)], {mark: mark._writer}, active,
+                             resumes=batch.resumes, required=True) as io:
+            batch.cache["state_io"] = io
+            msg = pickle.loads(pickle.dumps(ShardBatch.encode(batch)))
+            assert msg.levels == 6 and all(j.resume is None for j in msg.jobs)
+            other = msg.unpack(ws)
+            remote = other.cache["state_io"]
+            assert other.layout.parents == batch.layout.parents and other.layout.cu == batch.layout.cu
+            assert remote.pool is replica and replica.storage.data_ptr() != primary.storage.data_ptr()
+            io.packed(batch)
+            remote.packed(other)
+            assert remote.option_pages == io.option_pages
+            assert torch.equal(remote.block_table, io.block_table)
+            assert torch.equal(remote.slot_mapping, io.slot_mapping)
+            for local, packed in ((io, batch), (remote, other)):
+                ids, cold = local.resume_ids(packed.resumes)
+                assert cold == -1 and ids.keys() == {0, 1}
+                assert [local.table(1)[ids[i]].item() for i in range(2)] == [mark.blocks[0]] * 2
+                for key, (_, slot) in local.marks.items():
+                    assert local.state_table(1)[slot].item() == io.marks[key][0].blocks[0]
+    primary.manager.check_invariants()
 
 
 def test_chunk_worker_keeps_ids_and_uses_its_own_workspace():

@@ -1190,7 +1190,7 @@ def test_option_state_reuse_and_extension():
     lm = SimpleNamespace(embed_tokens=lambda ids: ids, rotary_emb=lambda h, pos: (pos, pos))
     bb = SimpleNamespace(device=pool.device, option_attention=True, layer_workspace=ws, lm=lm,
                          _gdn_tree_layout=Qwen35Options._gdn_tree_layout, _tree_layers=run_layers,
-                         _tree_maps=Qwen35Options._tree_maps)
+                         _tree_maps=Qwen35Options._tree_maps, forward_counts=dict(graph=0, packed=0))
     # A missing capture must still build eager slots after preparing the page table.
     from flide.backbones.qwen35.option_graphs import OptionGraphs
     bb.option_graphs = OptionGraphs(paged=True)
@@ -1232,6 +1232,84 @@ def _admission_engine():
     eng.sessions = eng.state_pool = eng._slots = None
     eng.budget, eng.prefill_chunk = 1024, 128
     return eng
+
+
+@pytest.mark.parametrize("chunk", [0, 64])
+def test_option_admission_splits_before_launch(chunk):
+    """A wide request can exceed the combined GDN budget while each group fits."""
+    from flide.runtime.engine import Plan, Read
+    from flide.runtime.memory.workspace import LayerWorkspace
+
+    eng = _admission_engine()
+    pool = eng.runtime_pool
+    eng.prefill_chunk = chunk
+    eng._pool_plan = SimpleNamespace(max_levels=38, max_prefix=512)
+    ws = LayerWorkspace(pool.device, 32768, pool, ((96, 512, 0),), packed_inputs=True,
+                        input_tokens=256, index_bytes=1024)
+    eng.backbone.layer_workspace = ws
+    eng.backbone.option_attention = True
+    calls = []
+
+    def forward(batch, **kw):
+        if not batch.jobs[0].option_groups:
+            return {}  # Prefill only. The mock suffix reads the branch IDs.
+        assert len(batch.jobs) == 1
+        job, = batch.jobs
+        assert job.start == (len(job.prefix) if chunk else 0)
+        depth = 1 + sum(map(len, job.option_groups))
+        assert depth <= eng._pool_plan.max_levels
+        assert job.tokens <= ws.token_limit(ws.storage.nbytes, depth)
+        calls.append(len(job.suffixes))
+        return {None: torch.tensor([[s[0]] for s in job.suffixes])}
+
+    eng.backbone.forward = forward
+    plan = Plan([1] * (129 if chunk else 2), [[i, 2, 3, 4] for i in range(64)], (Read(None),),
+                attention="causal_options", segments=(((1, 1, 1),),) * 64)
+    assert ws.token_limit(ws.storage.nbytes, 65) == 0
+    admitted = eng.plan_round([plan])
+    assert admitted.count == 1
+    with pool.reserve_round(admitted) as reservation:
+        finish = eng._launch_packed([plan], reserved=reservation.inputs)
+    outputs, _ = finish()
+    assert len(calls) > 1 and sum(calls) == 64
+    assert [branch[0][0][0] for branch in outputs[0]] == list(range(64))
+    assert not ws.misses and not pool.manager.busy_blocks()
+    pool.manager.check_invariants()
+
+
+def test_option_group_limits_and_optional_saves():
+    from flide.runtime.engine import Plan, Read
+    from flide.runtime.memory.budget import WorkspaceCapacityError
+    from flide.runtime.memory.workspace import LayerWorkspace
+    from flide.runtime.schedule import schedule
+
+    eng = _admission_engine()
+    eng.prefill_chunk = 0
+    eng._pool_plan = SimpleNamespace(max_levels=3)
+    pool = eng.runtime_pool
+    plan = Plan([1] * 8, [[2, 3, 4], [5, 6, 7, 8, 9], [10, 11, 12]], (Read(None),),
+                attention="causal_options", segments=(((1, 1),), ((1, 1), (1, 1)), ((1, 1),)))
+    session = {0: dict(start=0, resume=None, marks=(8,))}
+    for index_bytes in (0, 256):
+        ws = LayerWorkspace(pool.device, 16384, pool, ((96, 512, 0),), packed_inputs=True,
+                            input_tokens=64, index_bytes=index_bytes)
+        batches = schedule([plan], 1024, session, slots=3, workspace=ws)
+        pieces = sorted((p for mb in batches for p in mb.pieces), key=lambda p: p.branches)
+        assert [p.branches for p in pieces] == [[0], [1], [2]]
+        assert [p.job.marks for p in pieces] == [(8,) if index_bytes else (), (), ()]
+        assert pieces[1].job.option_groups == (plan.segments[1],)
+    # All pieces, including fully cached ones, retain a root slot.
+    from flide.runtime.memory.checkpoint import PrefixCheckpoint
+    mark = PrefixCheckpoint(pool, 8, None, (0, 1, 2))
+    hit = {0: dict(start=8, resume=Entry(plan.prefix, {8: mark}, {}), marks=())}
+    batches = schedule([plan], 1024, hit, slots=3, workspace=ws)
+    assert sorted((mb.tokens, mb.layout.levels) for mb in batches) == [(3, 2), (3, 2), (5, 3)]
+    assert eng.admit_round([plan]) == 1
+    eng._pool_plan.max_levels = 2
+    with pytest.raises(WorkspaceCapacityError, match="decision group 1 needs 3 recurrent slots"):
+        eng.plan_round([plan])
+    with pytest.raises(WorkspaceCapacityError, match="decision group 1"):
+        schedule([plan], 1024, slots=2)
 
 
 def test_fixed_chunk_startup_and_round_admission():

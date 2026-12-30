@@ -38,8 +38,27 @@ def gdn_gate_chunk_cumsum_scalar_kernel(
     HAS_BIAS: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    PERSISTENT: tl.constexpr = False,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_bh = tl.program_id(1).to(tl.int64)
+    if PERSISTENT:
+        # Captured trees prefix their compact list with a count row.
+        count = tl.load(chunk_indices).to(tl.int32)
+        for idx in range(tl.program_id(0), count, tl.num_programs(0)):
+            _gate_chunk(g, A_log, dt_bias, o, scale, cu_seqlens, chunk_indices + 2, T, idx, i_bh,
+                        H, BT, REVERSE, HAS_BIAS, HAS_SCALE, IS_VARLEN)
+    else:
+        _gate_chunk(g, A_log, dt_bias, o, scale, cu_seqlens, chunk_indices, T, tl.program_id(0), i_bh,
+                    H, BT, REVERSE, HAS_BIAS, HAS_SCALE, IS_VARLEN)
+
+
+@triton.jit
+def _gate_chunk(
+    g, A_log, dt_bias, o, scale, cu_seqlens, chunk_indices, T, i_t, i_bh,
+    H: tl.constexpr, BT: tl.constexpr,
+    REVERSE: tl.constexpr, HAS_BIAS: tl.constexpr, HAS_SCALE: tl.constexpr, IS_VARLEN: tl.constexpr,
+):
+    i_t = i_t.to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
 
     if IS_VARLEN:
@@ -79,6 +98,7 @@ def gdn_gate_chunk_cumsum(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
     output_dtype: torch.dtype | None = torch.float,
+    chunk_grid: int | None = None,
 ) -> torch.Tensor:
     B, T, H = g.shape
     BT = chunk_size
@@ -87,7 +107,7 @@ def gdn_gate_chunk_cumsum(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     o = torch.empty_like(g, dtype=output_dtype or g.dtype)
-    gdn_gate_chunk_cumsum_scalar_kernel[(NT, B * H)](
+    gdn_gate_chunk_cumsum_scalar_kernel[(chunk_grid or NT, B * H)](
         g=g,
         A_log=A_log,
         dt_bias=dt_bias,
@@ -99,6 +119,7 @@ def gdn_gate_chunk_cumsum(
         H=H,
         BT=BT,
         REVERSE=False,
+        PERSISTENT=chunk_grid is not None,
     )
     return o
 
