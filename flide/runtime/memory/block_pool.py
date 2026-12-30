@@ -43,7 +43,7 @@ class BlockPool:
                              rows=rows, layers=len(spec.recurrent), state_slots=spec.max_levels, tokens=tokens,
                              chunk=chunk, model_limit=model_limit, requested=requested,
                              minimum=minimum, accumulator_bytes=spec.accumulator_bytes, workspace_peak=workspace_peak,
-                             indexed=spec.packed_inputs, stream_bytes=stream_bytes)
+                             indexed=spec.packed_inputs, stream_bytes=stream_bytes, min_levels=spec.min_levels)
 
     def __init__(self, spec: MemorySpec, manager, cache):
         self.manager, self.cache, self.mark_dtype = manager, cache, spec.mark_dtype

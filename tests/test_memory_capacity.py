@@ -68,6 +68,94 @@ def test_cache_minimum_accumulator_and_model_limit():
         capacity(minimum=4096)
 
 
+@pytest.mark.parametrize("minimum", [None, 1024])
+def test_option_workspace_fits_full_budget_and_checks_extra_instructions(minimum):
+    from flide.backbones.pack import pack
+    from flide.backbones.qwen35.decoder import Qwen35
+    from flide.backbones.qwen35.options import Qwen35Options
+    from flide.runtime.engine import Engine, Plan, Read
+    from flide.runtime.memory.block_pool import BlockPool
+    from flide.runtime.radix_arena import RadixKVArena
+    from flide.runtime.schedule import schedule
+
+    # Zev 4B: rounding a one-level workspace to 119 blocks leaves only
+    # 4095 token rows for the two internal nodes of a single question.
+    bb = Qwen35Options.__new__(Qwen35Options)
+    bb.device, bb.dtype = torch.device("cpu"), torch.bfloat16
+    linear = SimpleNamespace(num_v_heads=32, head_k_dim=128, head_v_dim=128, key_dim=2048,
+                             value_dim=4096, conv1d=SimpleNamespace(weight=torch.empty(1, 4)))
+    bb.layers = [SimpleNamespace(linear_attn=linear, self_attn=SimpleNamespace(head_dim=256))] * 32
+    bb.layer_types = (["linear_attention"] * 3 + ["full_attention"]) * 8
+    bb._w = [{"heads": (16, 4), "inter": 9216}] * 32
+    spec = bb.memory_spec()
+    assert Qwen35.memory_spec(bb).min_levels == 1 and spec.min_levels == 2
+    engine = Engine.__new__(Engine)
+    engine.backbone, engine._memory_spec = bb, spec
+    engine.prefill_chunk, engine.budget = 0, 4096
+    engine.sessions = RadixKVArena(0, min_tokens=minimum, final_only=True) if minimum else None
+    cap = BlockPool.capacity_plan(spec, 1 << 30, minimum, tokens=4096, chunk=0,
+                                  model_limit=262144, requested=None)
+    assert cap.budget.workspace_blocks.capacity == 120
+    engine._pool_plan = cap
+    engine._init_planned_pool(cap.budget)
+    ws = bb.layer_workspace
+    assert ws.token_limit(ws.storage.nbytes, 2) == cap.max_forward >= 4096
+    plan = Plan([1] * 4077, [[1] * 19], (Read(None),), attention="causal_options",
+                segments=[((6, 3, 3, 3, 3),)])
+    assert engine.admit_round([plan]) == 1
+    batch, = schedule([plan], 4096, workspace=ws)
+    assert batch.layout.levels == 2 and batch.tokens == 4096
+    with ws.batch(pack([batch.pieces[0].job], "cpu")):
+        assert ws.borrowed == 1
+
+    # Same token count, but three instructions share one indivisible decision.
+    plan.segments = [((3, 3),) * 3]
+    with pytest.raises(WorkspaceCapacityError, match="workspace limit"):
+        engine.admit_round([plan])
+    with pytest.raises(WorkspaceCapacityError, match="unsplittable"):
+        schedule([plan], 4096, workspace=ws)
+
+
+@pytest.mark.parametrize("chunk", [0, 64])
+def test_minimum_levels_apply_to_mandatory_workspace(chunk):
+    opts = dict(chunk=chunk, requested=66, tokens=128, block=1024, indexed=True,
+                layout=((128, 1024, 0),), min_levels=2)
+    cap = capacity(**opts)
+    assert cap.max_forward >= 128
+    # 66 live rows, 2 states and the fixed overhead require 15 blocks,
+    # including the chunk map when enabled. A 64-token chunk needs 7 history blocks.
+    exact = (15 + (7 if chunk else 0)) * 1024
+    assert capacity(**opts, available=exact).max_forward >= 66
+    with pytest.raises(WorkspaceCapacityError, match="history"):
+        capacity(**opts, available=exact - 1)
+
+
+@pytest.mark.parametrize("tokens", [4, 4096, 4130])
+def test_workspace_probe_uses_option_forward(monkeypatch, tokens):
+    from flide.backbones.pack import OptionBatch
+    from flide.backbones.qwen35.options import Qwen35Options
+    from flide.runtime.memory import MemorySpec
+    from flide.runtime.memory.capacity import profile_batch
+    from flide.runtime.schedule import levels
+
+    spec = MemorySpec(torch.bfloat16, (), workspace=((96, 256, 0),), min_levels=2, packed_inputs=True)
+    bb = Qwen35Options.__new__(Qwen35Options)
+    bb.device = torch.device("cpu")
+    probes = []
+
+    def forward(batch):
+        assert isinstance(batch, OptionBatch) and batch.n_tokens == tokens
+        assert levels(batch.jobs[0]) == batch.layout.internal == spec.min_levels
+        assert len(batch.layout.read_nodes) == len(batch.layout.parents) - batch.layout.internal
+        probes.append(bb.layer_workspace.locked)
+
+    bb.forward = forward
+    for name in ("synchronize", "reset_peak_memory_stats", "memory_allocated", "max_memory_allocated"):
+        monkeypatch.setattr(torch.cuda, name, lambda device: 0)
+    profile_batch(bb, spec, tokens)
+    assert probes == [False, True]
+
+
 def test_model_context_applies_per_path_before_launch():
     from flide.runtime.engine import Engine, Plan, Read
 

@@ -50,8 +50,11 @@ class MemorySpec:
     mark_dtype: str = "fp32"
     io_type: type[BlockIO] | None = None
     packed_inputs: bool = False  # workspace rows include the packed input columns
+    min_levels: int = 1  # recurrent slots for one cold request, before additional branches
 
     def __post_init__(self):
+        if self.min_levels < 1 or (self.max_levels is not None and self.min_levels > self.max_levels):
+            raise ValueError("invalid minimum recurrent workspace levels")
         if self.mark_dtype not in ("fp32", "bf16"):
             raise ValueError("expected resolved fp32 or bf16 state precision")
         layers = self.attention + self.recurrent

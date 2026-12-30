@@ -81,7 +81,7 @@ def _level_limit(layout, limit, budget):
 
 def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens,
                   chunk, model_limit, requested, minimum=None, accumulator_bytes=0, workspace_peak=0, indexed=False,
-                  stream_bytes=0):
+                  stream_bytes=0, min_levels=1):
     """Plan separate scratch and history allocations within one upper bound. A non-None minimum enables persistent checkpoints.
 
     A prefix bound describes a cold text prefix with a short suffix. The
@@ -114,11 +114,13 @@ def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens
     if minimum is None:
         desired = (history(target) if target else count) if chunk else 0
     single = chunk + 2 if chunk else max(2, requested or 0)
-    floor_bytes = layer_bytes(layout, single, 1)
+    # Price the same cold request when reserving blocks and when deriving
+    # the input capacity. Extra input rows also take space away from states.
+    floor_bytes = layer_bytes(layout, single, min_levels)
     # Both the layout and the probe include packed inputs. Only the address
     # tables are additional. One request must be able to read all its pages
     # and append a full chunk even when the preferred batch does not fit.
-    batch_bytes = max(floor_bytes, layer_bytes(layout, tokens, 1), workspace_peak)
+    batch_bytes = max(floor_bytes, layer_bytes(layout, tokens, min_levels), workspace_peak)
 
     def indices(scratch, live=0):
         if not indexed or (minimum is None and not chunk and not stream_blocks):
@@ -174,10 +176,10 @@ def plan_capacity(*, available, layout, block, rows, layers, state_slots, tokens
         # enough indices for reads, which could prevent any future hits.
         per_token = tuple((row + _INDEX_BYTES_PER_TOKEN, state, kv) for row, state, kv in layout)
         pages = max(0, data - layers)
-        live = min(live, max(single, layer_token_limit(per_token, scratch * block - pages * 4)))
+        live = min(live, max(single, layer_token_limit(per_token, scratch * block - pages * 4, min_levels)))
     spare = (scratch * block - floor_bytes) // 8 * 8
     maps = min(spare, indices(scratch, live))
-    forward = layer_token_limit(layout, scratch * block - maps)
+    forward = layer_token_limit(layout, scratch * block - maps, min_levels)
     if chunk:
         kv_blocks = data - layers
         prefix = kv_blocks * rows
@@ -221,9 +223,9 @@ def plan_grouped(spec, available, minimum, *, tokens, model_limit, requested, wo
     # One cold batch can save all its prefixes. A cache hit can use bytes
     # left over from shorter live projections to stage more history.
     length = max(tokens, floor or 0)
-    target = max(workspace_peak, layer_bytes(spec.workspace, length, 1, length if groups else 0))
+    target = max(workspace_peak, layer_bytes(spec.workspace, length, spec.min_levels, length if groups else 0))
     scratch = min((available - reserve) // unit, math.ceil(target / unit))
-    forward = layer_token_limit(spec.workspace, scratch * unit, include_stream=bool(groups))
+    forward = layer_token_limit(spec.workspace, scratch * unit, spec.min_levels, include_stream=bool(groups))
     if forward < max(2, floor or 0) or scratch * unit < workspace_peak:
         raise WorkspaceCapacityError(
             f"pool budget {available} bytes cannot fit {reserve} KV bytes and "
@@ -245,20 +247,23 @@ def profile_batch(bb, spec, tokens, workspace_limit=None, *, index_bytes=0):
     from ...backbones.pack import PACKED_INPUT_BYTES, Job, pack
     from ...formats.base import Read
     dev = bb.device
-    # Use a packed mix of short sequences to exercise the token budget
-    # without an artificial quadratic attention pass over a single prompt.
-    jobs = max(1, min(spec.max_levels or tokens, tokens // 2, (tokens + 1023) // 1024))
     inputs = tokens if spec.packed_inputs else 0
     ws = LayerWorkspace(dev, inputs * PACKED_INPUT_BYTES + index_bytes, layout=spec.workspace,
                         profiling=True, packed_inputs=spec.packed_inputs, input_tokens=inputs, index_bytes=index_bytes)
-    if workspace_limit is not None:
-        while jobs > 1 and ws.token_limit(workspace_limit, jobs) < tokens:
-            jobs //= 2
-    length, extra = divmod(tokens, jobs)
+    profile_job = getattr(bb, "workspace_profile_job", None)
+    if profile_job is not None:
+        jobs = [profile_job(tokens)]
+    else:
+        # Exercise the token budget without a quadratic pass over a single prompt.
+        count = max(1, min(spec.max_levels or tokens, tokens // 2, (tokens + 1023) // 1024))
+        if workspace_limit is not None:
+            while count > 1 and ws.token_limit(workspace_limit, count) < tokens:
+                count //= 2
+        length, extra = divmod(tokens, count)
+        jobs = [Job([1] * (length + (i < extra) - 1), [[1]], [(Read(None),)]) for i in range(count)]
 
     def probe():
-        batch = pack([Job([1] * (length + (i < extra) - 1), [[1]], [(Read(None),)])
-                      for i in range(jobs)], dev, input_buffer=ws.input_buffer(tokens * PACKED_INPUT_BYTES))
+        batch = pack(jobs, dev, input_buffer=ws.input_buffer(tokens * PACKED_INPUT_BYTES))
         bb.forward(batch)
 
     previous = getattr(bb, "layer_workspace", None)

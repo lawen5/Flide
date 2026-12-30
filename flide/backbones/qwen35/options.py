@@ -1,13 +1,17 @@
 """Qwen3.5 with isolated option branches, selected by the Zev format."""
 from __future__ import annotations
 
+from dataclasses import replace
+from itertools import accumulate
+
 import numpy as np
 import torch
 
-from ...formats.base import FINAL
+from ...formats.base import FINAL, Read
+from ...runtime.memory.budget import WorkspaceCapacityError
 from ...runtime.memory.workspace import with_workspace
 from ...runtime.option_tree import OptionNodes, option_tree
-from ..pack import OptionBatch, PackedBatch
+from ..pack import Job, OptionBatch, PackedBatch
 from .decoder import Qwen35, _gdn_chunks
 
 
@@ -15,6 +19,24 @@ class Qwen35Options(Qwen35):
     """Use the usual decoder for causal prefill chunks and a tree for option groups."""
 
     option_attention = True
+
+    def memory_spec(self, mark_dtype="fp32"):
+        # The root and the instruction both feed children, even without caching.
+        return replace(super().memory_spec(mark_dtype), min_levels=2)
+
+    @staticmethod
+    def workspace_profile_job(tokens: int) -> Job:
+        # Keep one root and one instruction. Split long probes into isolated
+        # leaves to avoid a quadratic attention pass over the whole budget.
+        if tokens < 4:
+            raise WorkspaceCapacityError("isolated options need a root, instruction, option and decision")
+        span = 1024
+        prefix = min(span, tokens - 3)
+        remaining = tokens - prefix - 2  # instruction and decision
+        spans = tuple(min(span, remaining - i) for i in range(0, remaining, span))
+        ends = (end - remaining - 2 for end in accumulate(spans))
+        return Job([1] * prefix, [[1] * (tokens - prefix)], [(Read(None, positions=(-1, *ends)),)],
+                   option_groups=(((1, *spans),),))
 
     @staticmethod
     def option_graph_runner(*, paged):
