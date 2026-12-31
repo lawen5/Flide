@@ -63,6 +63,22 @@ def test_controls_reach_http_and_keep_tensor_parallel(deployment, frontends):
     assert os.environ["FLIDE_NO_META"] == "1"
 
 
+@pytest.mark.parametrize("frontends", [0, 2])
+def test_graph_limit_is_separate_from_batch_budget(deployment, frontends):
+    serve.run(parse("--device", "cuda:0", "--cuda-graph-max-tokens", "4096",
+                    "--budget", "16384", "--frontends", str(frontends)))
+    kwargs = deployment["Engine"].call_args.kwargs
+    assert kwargs["capture"] == 4096 and kwargs["budget"] == 16384
+    assert kwargs["backbone_options"]["cuda_graphs"]
+
+
+@pytest.mark.parametrize("args", [("0",), ("-1",), ("8192", "--no-cuda-graphs")])
+def test_invalid_graph_limit(args):
+    with pytest.raises(SystemExit) as error:
+        parse("--cuda-graph-max-tokens", *args)
+    assert error.value.code == 2
+
+
 def test_default_controls_remain_optional(deployment):
     serve.run(parse())
     options = deployment["create_app"].call_args.kwargs

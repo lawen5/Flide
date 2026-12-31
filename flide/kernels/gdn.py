@@ -2,9 +2,8 @@
 
 The stream holds sequences in slots: prefix slots first, then branch slots (each branch starts from the final state
 of its request's prefix). Lengths, chunk lists and state indices are device tensors filled before each replay; slots
-past the real ones have length zero. The per-chunk kernels run over a fixed-length chunk list whose entries past the
-real chunks point at an empty slot; a graph sizes the list for its worst round (many short sequences), so a long
-sequence fills under half of it and those entries must cost nothing. fla's fused kkt + solve kernel returns on them.
+past the real ones have length zero. Captured option trees compact chunk starts into a counted list once per replay.
+Other graphs may pad their chunk lists with entries pointing at an empty slot.
 The recurrence over chunks and the outputs run here in one kernel, once per level of prefix slots and once for the
 branch slots (reading their initial state through an index); it skips empty slots and takes the initial state by
 index. It is derived from flash-linear-attention's chunk_gated_delta_rule_fwd_kernel_h_blockdim64 and
@@ -31,7 +30,7 @@ def _blackwell() -> bool:
     return gpu.blackwell()
 
 
-def solve(k, g, beta, cu, chunks, HV: int, chunk_size: int = 64, scratch=torch):
+def solve(k, g, beta, cu, chunks, HV: int, chunk_size: int = 64, scratch=torch, chunk_grid=None):
     """(I + A)^-1 of every chunk in the list, A the strictly lower, gated and beta-weighted part of K K^T, as
     [1, T, HV, 64] in k's dtype (fla's fused kkt + solve kernel, which returns on padding entries)."""
     from .fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_kkt_solve_kernel
@@ -40,8 +39,9 @@ def solve(k, g, beta, cu, chunks, HV: int, chunk_size: int = 64, scratch=torch):
         raise ValueError(f"chunk size {chunk_size}: the fused solve takes 64")
     _, T, H, K = k.shape
     A = scratch.empty(1, T, HV, chunk_size, device=k.device, dtype=k.dtype).zero_()
-    chunk_gated_delta_rule_fwd_kkt_solve_kernel[(chunks.shape[0], HV)](
-        k=k, g=g, beta=beta, A=A, cu_seqlens=cu, chunk_indices=chunks, T=T, H=H, HV=HV, K=K, BT=chunk_size, BC=16)
+    chunk_gated_delta_rule_fwd_kkt_solve_kernel[(chunk_grid or chunks.shape[0], HV)](
+        k=k, g=g, beta=beta, A=A, cu_seqlens=cu, chunk_indices=chunks, T=T, H=H, HV=HV, K=K, BT=chunk_size, BC=16,
+        PERSISTENT=chunk_grid is not None)
     return A
 
 
@@ -64,7 +64,7 @@ def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H:
             K: tl.constexpr, V: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, USE_H0: tl.constexpr,
             STORE_HT: tl.constexpr, H0_SK: tl.constexpr, H0_SV: tl.constexpr, TAKEN, HS, VN, COFF,
             SPLIT: tl.constexpr, POOL=None, WRITE_IDS=None, INDEXED: tl.constexpr = False,
-            READ_MAP=None, WRITE_MAP=None, READ_STRIDE=0, WRITE_STRIDE=0, LIVE_HT=None):
+            READ_MAP=None, WRITE_MAP=None, READ_STRIDE=0, WRITE_STRIDE=0, LIVE_HT=None, SHORT: tl.constexpr = False):
     """The recurrence over one slot's chunks and its outputs, with the corrected values made from the chunk's solved
     matrix: v_new = (I + A)^-1 diag(beta) (v - exp(g) (k S)), so no w, u kernel and none of its two [T, HV, 128]
     outputs. k S is formed in float32 and decayed after the product; beta (v - exp(g) k S) is formed in float32 and
@@ -80,7 +80,7 @@ def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H:
     # An exact prefix hit has no rows. Forward its initial state to ht
     # for the branches, without changing the skip semantics of padded graph slots.
     if T > 0 or (INDEXED and USE_H0):
-        NT = tl.cdiv(T, BT)
+        NT = 1 if SHORT else tl.cdiv(T, BT)
         b_h1 = tl.zeros([64, BV], dtype=tl.float32)
         if K > 64:
             b_h2 = tl.zeros([64, BV], dtype=tl.float32)
@@ -97,7 +97,9 @@ def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H:
         m_k1 = o_k1 < K
         o_k2 = 64 + o_k1
         m_k2 = o_k2 < K
-        o_c = tl.arange(0, BT)
+        # Short nodes occupy one partial chunk. Keep the 64-column stride
+        # of the solved matrix, and only read its top-left 16x16 triangle.
+        o_c = tl.arange(0, 16 if SHORT else BT)
         if USE_H0:
             src = tl.load(h0_idx + i_n).to(tl.int64)
             if not INDEXED or src >= 0:
@@ -437,17 +439,49 @@ def gates(p, nv: int, scratch=torch):
 
 
 @triton.jit
+def _tree_slot(q, k, v, A, beta, g, o, h0, parents, ht, cu, node, head, lane, scale, table, stride,
+               H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+               BT: tl.constexpr, BV: tl.constexpr, POOL, WRITE_IDS, WRITE_STRIDE, SHORT: tl.constexpr):
+    _slot_x(q, k, v, A, beta, g, o, h0, parents, ht, cu, node, head, lane, scale,
+            H, HV, K, V, BT, BV, h0 is not None, ht is not None,
+            V, 1, None, None, None, None, False, POOL=POOL, WRITE_IDS=WRITE_IDS,
+            INDEXED=True, READ_MAP=table, READ_STRIDE=stride, WRITE_MAP=table,
+            WRITE_STRIDE=WRITE_STRIDE, SHORT=SHORT)
+
+
+@triton.jit
 def _tree_xo(q, k, v, A, beta, g, o, h0, parents, ht, cu, bounds, scale, table, stride,
              H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
-             BT: tl.constexpr, BV: tl.constexpr, POOL=None, WRITE_IDS=None, WRITE_STRIDE=0):
-    """Run just the active nodes of a captured level, keeping absolute parent IDs."""
+             BT: tl.constexpr, BV: tl.constexpr, POOL=None, WRITE_IDS=None, WRITE_STRIDE=0,
+             ROOT: tl.constexpr = False):
+    """Schedule a captured level using its live bounds and absolute parent IDs."""
     begin = tl.load(bounds)
     end = tl.load(bounds + 1)
-    for task in range(tl.program_id(0), (end - begin) * HV, tl.num_programs(0)):
-        _slot_x(q, k, v, A, beta, g, o, h0, parents, ht, cu, begin + task // HV, task % HV,
-                tl.program_id(1), scale, H, HV, K, V, BT, BV, h0 is not None, ht is not None,
-                V, 1, None, None, None, None, False, POOL=POOL, WRITE_IDS=WRITE_IDS,
-                INDEXED=True, READ_MAP=table, READ_STRIDE=stride, WRITE_MAP=table, WRITE_STRIDE=WRITE_STRIDE)
+    tasks = (end - begin) * HV
+    pid = tl.program_id(0)
+    lane = tl.program_id(1)
+    if ROOT and BV == 32 and V >= 2 * BV:
+        # A small number of independent roots can leave SMs idle. Split
+        # value columns across idle programs, preserving the time reduction.
+        if tasks * tl.num_programs(1) < tl.num_programs(0):
+            if pid < 2 * tasks:
+                _tree_slot(q, k, v, A, beta, g, o, h0, parents, ht, cu,
+                           begin + pid // (2 * HV), pid // 2 % HV, lane * 2 + pid % 2,
+                           scale, table, stride, H, HV, K, V, BT, BV // 2, POOL, WRITE_IDS, WRITE_STRIDE, False)
+            return
+    for task in range(pid, tasks, tl.num_programs(0)):
+        node = begin + task // HV
+        if ROOT:
+            short = False
+        else:
+            length = tl.load(cu + node + 1) - tl.load(cu + node)
+            short = (length > 0) & (length <= 16)
+        if short:
+            _tree_slot(q, k, v, A, beta, g, o, h0, parents, ht, cu, node, task % HV, lane,
+                       scale, table, stride, H, HV, K, V, BT, BV, POOL, WRITE_IDS, WRITE_STRIDE, True)
+        else:
+            _tree_slot(q, k, v, A, beta, g, o, h0, parents, ht, cu, node, task % HV, lane,
+                       scale, table, stride, H, HV, K, V, BT, BV, POOL, WRITE_IDS, WRITE_STRIDE, False)
 
 
 def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=None, resume_idx=None,
@@ -457,12 +491,13 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
     prefix slots, level by level). q, k [1, T, H, K] L2-normalized per head; v [1, T, HV, V]; a [1, T, HV] the raw gate
     input, beta [1, T, HV] through its sigmoid (`conv(..., l2norm_heads=...)`, `gates`); cu [S + 1] over all slots
     (the prefix levels' slots in order, then the branch slots); chunks [NT, 2] the stream's chunk list (slot, chunk),
-    padded with chunks of an empty slot; h0_idx [S - levels[0]]: for every slot after level 1, the final state (row of
+    optionally padded with chunks of an empty slot; h0_idx [S - levels[0]]: for every slot after level 1, the final state (row of
     the returned states) it starts from; level 1 starts from resume[resume_idx[i]] when given, else from zero.
     `checkpoint`: optional (FP32/BF16 state pool, destination IDs) for prefix levels. A negative ID
     skips the store. With `indexed`, a negative first-level resume ID starts at zero.
     `level_bounds`: captured read-only option trees use compact slot IDs. The tensor holds starts
     for roots, instructions and leaves, followed by the end. h0_idx includes root resume IDs.
+    These trees can supply a [T + 1, 2] chunk table with the count in [0, 0] and pairs starting at row 1.
     `forward_empty`: propagate dense resume states through zero-token prefix slots on exact hits.
     `direct_branches`: exact hits have no prefix slot. Branch IDs >= 0 read resume rows,
     negative IDs read ht[-1 - id]. With no live prefix levels, ht is None.
@@ -473,8 +508,13 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
 
     _, T, HV, V = v.shape
     K = k.shape[-1]
-    g = gdn_gate_chunk_cumsum(a, A_log, chunk_size, scale=RCP_LN2, dt_bias=dt_bias, cu_seqlens=cu, chunk_indices=chunks)
-    A = solve(k, g, beta, cu, chunks, HV, chunk_size, scratch)
+    # Only captured trees use a count-prefixed chunk table. Both kernels
+    # read its live extent without a host sync or a graph per chunk count.
+    counted = level_bounds is not None and chunks.shape == (T + 1, 2)
+    chunk_grid = min(T, gpu.sms(k.device)) if counted else None
+    g = gdn_gate_chunk_cumsum(a, A_log, chunk_size, scale=RCP_LN2, dt_bias=dt_bias, cu_seqlens=cu,
+                              chunk_indices=chunks, chunk_grid=chunk_grid)
+    A = solve(k, g, beta, cu, chunks, HV, chunk_size, scratch, chunk_grid)
     o = scratch.empty(*v.shape, device=v.device, dtype=v.dtype)
     if direct_branches and resume is None:
         raise ValueError("direct GDN branches need resume states")
@@ -492,7 +532,8 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
             _tree_xo[grid](q, k, v, A, beta, g, o, initial, h0_idx, final, cu, level_bounds[level:],
                            K ** -0.5, table if level == 0 else None,
                            initial.stride(0) if initial is not None else 0, q.shape[2], HV, K, V, chunk_size,
-                           POOL=pool, WRITE_IDS=writes, WRITE_STRIDE=pool.stride(0) if pool is not None else 0, **cfg)
+                           POOL=pool, WRITE_IDS=writes, WRITE_STRIDE=pool.stride(0) if pool is not None else 0,
+                           ROOT=level == 0, **cfg)
         return o, ht
     sm90 = None if split or pooled else _gluon()   # (a stream shorter than LONG_SLOT has no slot it would take)
     sm90 = sm90 if sm90 is not None and T >= LONG_SLOT and sm90.usable(q, k, v, A, chunk_size) else None

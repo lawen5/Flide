@@ -6,6 +6,8 @@ from itertools import accumulate
 
 import torch
 
+from .parallel import world
+
 _MIN_GRAPH_BYTES = 1 << 20
 
 
@@ -36,6 +38,7 @@ class GraphPlan:
         self.failed = set()
         self.estimate_bytes = self.additional_bytes = 0
         self.used_bytes = self.peak_capture_bytes = self.skipped = 0
+        self.capture_oom = False
         self._profiled = self._bound = False
         self._floor = 0
 
@@ -80,23 +83,42 @@ class GraphPlan:
         self.skipped = len(candidates)
         if not self._count:
             return
-        baseline = before = _memory(self.device)
-        for shape in candidates[:self._count]:
-            if before[0] < self._floor or (self.budget_bytes and self.used_bytes >= self.budget_bytes):
+        baseline = current = _memory(self.device)
+        kept = []
+        for i, shape in enumerate(candidates[:self._count]):
+            # The estimate sized the KV pool. At binding time use the actual
+            # free space above the serving floor, even if earlier graphs cost
+            # more than expected. Retained probes have zero additional cost.
+            cost = self._costs[i + 1] - self._costs[i]
+            if current[0] < self._floor + cost:
                 break
             self.skipped -= 1
-            success = capture(shape)
-            if not success:
+            try:
+                success = capture(shape)
+            except torch.OutOfMemoryError:
+                if world() > 1:
+                    raise  # Another rank may still be in a collective.
+                self.capture_oom = True
+                success = False
+            if success:
+                kept.append(shape)
+            else:
                 self.failed.add(shape)
             after = _memory(self.device)
-            self.used_bytes = _growth(baseline, after)
-            self.peak_capture_bytes = max(self.peak_capture_bytes, _growth(before, after))
-            if self.used_bytes > self.budget_bytes or after[0] < self._floor:
-                if success and discard is not None:
-                    discard(shape)
-                    self.skipped += 1
+            self.peak_capture_bytes = max(self.peak_capture_bytes, _growth(current, after))
+            current = after
+            if self.capture_oom or current[0] < self._floor:
                 break
-            before = after
+
+        # Shared pools may retain allocations after a graph is dropped.
+        # Recheck free memory after each eviction, newest graph first.
+        while current[0] < self._floor and kept and discard is not None:
+            discard(kept.pop())
+            self.skipped += 1
+            if self.device is not None and torch.device(self.device).type == "cuda":
+                torch.cuda.empty_cache()
+            current = _memory(self.device)
+        self.used_bytes = _growth(baseline, current)
 
 
 # SPDX-License-Identifier: Apache-2.0

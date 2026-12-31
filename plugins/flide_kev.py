@@ -21,10 +21,6 @@ between <|vision_start|> and <|vision_end|> ahead of it, through the checkpoint'
 budget of 512 x 512 pixels as the release sizes them (each at least 128 x 128), and special tokens left in the text
 get the brackets ‹ and ［.
 
-Zev forks each question after the state and each option after its instruction. The final decision
-reads the group with full attention and an independent recurrent history. Its multi-head pointer
-combines per-head dot products with a residual MLP. See flide.runtime.option_tree.
-
 Drex is Kev's readout on merged weights, read through Nace's fork of Kev's code: the checkpoint's own tokenizer, states
 and rows of up to 16,384 tokens each (`context` raises both, to at most 131,072, as KEV_CONTEXT does), refused past
 them, and a score's confidence 1 - E|level - mode| / (L - 1). Its head.pt carries `state_bidir`, which Kev's does not;
@@ -32,88 +28,23 @@ the release refuses it true on a hybrid backbone, and so does Flide.
 """
 from __future__ import annotations
 
-import json
 import math
-import re
-from pathlib import Path
 from typing import Any
 
 import torch
 import transformers
 
-from flide.api.answers import _round, make_choice, make_noul, make_score
-from flide.api.schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
+from _pointer import (LEGACY, READ, _PointerFormat, _check_criteria, _decision_alphabet, _distance_score,
+                      _meta, _options, render)
+from flide.api.answers import make_score
+from flide.api.schema import SystemOneRequest
 from flide.formats import register
-from flide.formats.base import Format, Plan, Read
-from flide.formats.next_token import NextToken, TokenRows
-
-HEAD = "head.pt"
-READ = "pointer"
-LEGACY = ["<|fim_prefix|>", "<|fim_middle|>", "<|box_start|>", "<|box_end|>", "<|fim_suffix|>"]
-V1 = ["<|jev_state|>", "<|jev_question|>", "<|jev_option|>", "<|jev_end_option|>", "<|jev_decide|>"]
-_SPECIAL = re.compile(r"<\|([A-Za-z0-9_]+)\|>")
-
-
-def _meta(model_dir: str) -> dict | None:
-    """The checkpoint's head.pt (the pointer head and its settings), or None when the directory has no pointer head."""
-    path = Path(model_dir) / HEAD
-    if not path.is_file():
-        return None
-
-    try:
-        meta = torch.load(str(path), map_location="cpu", weights_only=True)
-    except Exception:
-        return None
-    head = meta.get("head") if isinstance(meta, dict) else None
-    if not isinstance(head, dict) or not {"q.weight", "k.weight"} <= set(head):
-        return None
-    meta.setdefault("head_dim", head["q.weight"].shape[0])   # kev-0.5b's does not name it
-    return meta
-
-
-def _saved_tokenizer(model_dir: str):
-    """The checkpoint's own tokenizer, of the class its tokenizer_config.json names, as it loads from its own directory
-    (the directory an adapter runs from also holds its base's config.json, which would choose the base's class)."""
-    cfg = json.loads((Path(model_dir) / "tokenizer_config.json").read_text())
-    cls = getattr(transformers, cfg.get("tokenizer_class") or "", None) or transformers.AutoTokenizer
-    return cls.from_pretrained(model_dir, local_files_only=True)
-
-
-def render(v: Any, indent: int = 0, *, keep_empty=False) -> str:
-    """A request value as the releases flatten it: objects as "key: value" lines, arrays as "- item" lines, nested
-    values indented two spaces a level, None as nothing."""
-    pad = "  " * indent
-    if v is None:
-        return ""
-    if isinstance(v, (str, int, float, bool)):
-        return str(v)
-    if keep_empty and not v:
-        return pad + json.dumps(v)
-    if isinstance(v, list):
-        return "\n".join(f"{pad}- {render(x, indent + 1, keep_empty=keep_empty).lstrip()}" for x in v)
-    return "\n".join(f"{pad}{k}:\n{render(x, indent + 1, keep_empty=keep_empty)}"
-                     if isinstance(x, (dict, list)) else f"{pad}{k}: {render(x)}"
-                     for k, x in v.items())
-
-
-def option_text(name: str, desc: Any, *, keep_empty=False) -> str:
-    """An option between its delimiters: its name, then ": " and its description when it has one."""
-    return name if desc is None or desc == "" else f"{name}: {render(desc, keep_empty=keep_empty)}"
-
-
-def _options(q, *, keep_empty=False) -> tuple[str, list[str]]:
-    """A question's kind and the text of each of its options in order (a noul is the options "no" then "yes")."""
-    if isinstance(q, NoulQuestion):
-        c = q.criteria
-        return "noul", [option_text("no", None if c is None else c.false, keep_empty=keep_empty),
-                        option_text("yes", None if c is None else c.true, keep_empty=keep_empty)]
-    if isinstance(q, ChoiceQuestion):
-        return "choice", [option_text(k, v, keep_empty=keep_empty) for k, v in q.criteria.items()]
-    return "score", [render(x, keep_empty=keep_empty) for x in q.criteria]
+from flide.formats.base import Plan, Read
+from flide.formats.next_token import NextToken
 
 
 @register("kev")
-class Kev(Format):
+class Kev(_PointerFormat):
     """Kev's pointer readout on Qwen3.5, Qwen2 and Qwen3 bases (the module docstring gives the prompt and limits)."""
 
     backbones = ("qwen3_5", "qwen3_5_text", "qwen2", "qwen3")   # qwen3_5_text: kev-27b's full weights
@@ -126,29 +57,8 @@ class Kev(Format):
     images = False
 
     def __init__(self, model_dir: str, tokenizer=None, temperature: float | None = None):
-        """Reads head.pt and the tokenizer the release reads; `temperature` overrides the checkpoint's."""
-        self.model_dir = model_dir
-        self.meta = _meta(model_dir)
-        if self.meta is None:
-            raise ValueError(f"{model_dir}: no pointer head ({HEAD})")
-        if tokenizer is None:   # the release reads its base checkpoint's tokenizer unless head.pt says it saved its own
-            if self.meta.get("tokenizer_saved") or not self.meta.get("base"):
-                tokenizer = _saved_tokenizer(model_dir)
-            else:
-                tokenizer = transformers.AutoTokenizer.from_pretrained(self.meta["base"],
-                                                                       revision=self.meta.get("base_revision"))
-        self.tokenizer = tokenizer
-        self.delimiters = self._alphabet(self.tokenizer)
-        ids = [self.tokenizer.convert_tokens_to_ids(t) for t in self.delimiters]
-        if any(i is None or i == self.tokenizer.unk_token_id for i in ids):
-            raise ValueError(f"{model_dir}: the tokenizer lacks the delimiters {self.delimiters}")
-        self.state_id, self.question_id, self.open_id, self.close_id, self.decide_id = ids
-        self.dim = int(self.meta["head_dim"])
+        super().__init__(model_dir, tokenizer, temperature)
         self.scale = 1 / math.sqrt(self.dim)
-        t = self.meta.get("temperature", 1.0) if temperature is None else temperature
-        self.temperature = float(t)
-        if not math.isfinite(self.temperature) or self.temperature <= 0:
-            raise ValueError("temperature must be finite and positive")
         head = self.meta["head"]
         self.residual = None
         if "residual.0.weight" in head:
@@ -167,24 +77,6 @@ class Kev(Format):
     def _alphabet(tok) -> list[str]:
         """The five delimiters: state, question, option open, option close, decide."""
         return LEGACY
-
-    def load_heads(self, backbone) -> dict[str, Any]:
-        """The pointer head's q and k projections as one matrix, so a read row holds q then k."""
-        h = self.meta["head"]
-        w = torch.cat([h["q.weight"], h["k.weight"]]).to(backbone.device)
-        b = torch.cat([h["q.bias"], h["k.bias"]]).to(backbone.device)
-        return {READ: TokenRows(w, list(range(w.shape[0])), bias=b)}
-
-    def _safe(self, text: str) -> str:
-        """`text` with every <|name|> and every delimiter broken up as <¦name¦>, so no text makes a delimiter."""
-        text = _SPECIAL.sub(r"<¦\1¦>", text)
-        for d in self.delimiters:
-            text = text.replace(d, d.replace("<", "<¦", 1).replace(">", "¦>", 1))
-        return text
-
-    def _tokens(self, text: str) -> list[int]:
-        """Token ids of `text` once made safe, without special tokens."""
-        return self.tokenizer(self._safe(text), add_special_tokens=False).input_ids
 
     def _check(self, request: SystemOneRequest) -> None:
         """Refuses what the release refuses before rendering (images, for a text-only family)."""
@@ -232,21 +124,6 @@ class Kev(Format):
         for (name, kind, _), branch in zip(plan.data, outputs, strict=True):
             yield name, kind, self.logits(branch[0])
 
-    def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
-        """Each question's softmax over its option logits, as a noul, choice or score answer."""
-        answers = {}
-        for name, kind, logits in self._question_logits(request, plan, outputs):
-            probs = torch.softmax(logits, -1).tolist()
-            q = request.questions[name]
-            if kind == "noul":
-                answers[name] = make_noul(probs[1])
-            elif kind == "choice":
-                answers[name] = make_choice([str(k) for k in q.criteria], probs)
-            else:
-                answers[name] = self._score(list(q.criteria), probs)
-        usage = Usage(input_tokens=plan.tokens, output_tokens=len(plan.data))
-        return SystemOneResponse(model="", answers=answers, usage=usage), {"format": self.name, "tokens": plan.tokens}
-
     def _score(self, levels: list, probs: list[float]):
         """A score answer, with the API's confidence."""
         return make_score(levels, probs)
@@ -281,13 +158,7 @@ class Drex(Kev):
         return (meta is not None and "state_bidir" in meta and "decision_mode" not in meta
                 and "head_type" not in meta)
 
-    def _score(self, levels: list, probs: list[float]):
-        """A score answer with Drex's confidence, 1 - E|level - mode| / (L - 1)."""
-        a = make_score(levels, probs)
-        L = len(probs)
-        mode = max(range(L), key=probs.__getitem__)
-        conf = 1.0 if L == 1 else 1.0 - sum(p * abs(i - mode) for i, p in enumerate(probs)) / (L - 1)
-        return a.model_copy(update={"confidence": _round(conf)})
+    _score = staticmethod(_distance_score)
 
 
 @register("jevany")
@@ -329,34 +200,17 @@ class JevAny(Kev):
 
     def __init__(self, model_dir, tokenizer=None, temperature=None):
         super().__init__(model_dir, tokenizer, temperature)
-        if type(self) is JevAny and (self.meta.get("attention_mode") == "causal_options"
-                                     or self.meta.get("pointer_heads", 1) > 1):
+        if self.meta.get("attention_mode") == "causal_options" or self.meta.get("pointer_heads", 1) > 1:
             raise ValueError("this checkpoint needs isolated options and a multi-head pointer, use format zev")
 
-    @staticmethod
-    def _alphabet(tok) -> list[str]:
-        """The delimiters the saved tokenizer names: its own five, or the legacy or v1 set."""
-        kw = getattr(tok, "init_kwargs", {})
-        explicit = kw.get("jevany_decision_tokens")
-        if explicit is not None:
-            if not isinstance(explicit, list) or len(explicit) != 5 or len(set(explicit)) != 5:
-                raise ValueError("jevany_decision_tokens must be five distinct strings")
-            return explicit
-        schema = kw.get("jevany_token_schema", "legacy")
-        if schema not in ("legacy", "v1"):
-            raise ValueError(f"unknown JevAny tokenizer schema {schema!r}")
-        return LEGACY if schema == "legacy" else V1
+    _alphabet = staticmethod(_decision_alphabet)
 
     def _check(self, request: SystemOneRequest) -> None:
         """The release's refusals: question count, noul criteria, score levels, image count, one question with images."""
         super()._check(request)
         if len(request.questions) > self.max_questions:
             raise ValueError(f"{len(request.questions)} questions, maximum is {self.max_questions}")
-        for name, q in request.questions.items():
-            if isinstance(q, NoulQuestion) and q.criteria is not None and q.criteria.model_extra:
-                raise ValueError(f"question {name!r}: noul criteria only accepts false and true")
-            if q.type == "score" and len(q.criteria) < 2:
-                raise ValueError(f"question {name!r}: a score needs two levels or more")
+        _check_criteria(request)
         refs = getattr(request, "images", None) or []
         if len(refs) > self.max_images:
             raise ValueError(f"images: {len(refs)}, maximum is {self.max_images}")
@@ -405,167 +259,6 @@ class JevAny(Kev):
                   "mm_token_type_ids": (out["input_ids"][:, :start] == p.image_token_id).long()}
         reads = [(Read(READ, positions=(-1, *(e - len(ids) for e in ends))),)]
         return Plan(ids[:start], [ids[start:]], reads, [(name, kind, len(texts))], vision=vision)
-
-
-def _pointer_scores(matches, heads, layers, temperature):
-    from torch.nn import functional as F
-    from flide import settings
-
-    def linear(x, layer):
-        if x.is_cuda and settings.batch_invariant:
-            from flide.kernels.invariant import mm
-            return mm(x, layer[0]) + layer[1]
-        return F.linear(x, *layer)
-
-    width = matches.shape[-1] // heads
-    scores = matches.unflatten(-1, (heads, width)).sum(-1) / math.sqrt(width)
-    first, second, out = layers
-    h = F.gelu(linear(torch.cat((matches, scores), -1), first))
-    residual = linear(h + F.gelu(linear(h, second)), out).squeeze(-1)
-    return (scores.sum(-1) / math.sqrt(heads) + residual) / temperature
-
-
-class _ZevPointer:
-    def __init__(self, projection, model, device):
-        self.projection = projection
-        self.layers = [(w.to(device), b.to(device)) for w, b in model.layers]
-        self.heads, self.temperature = model.heads, model.temperature
-
-    def __call__(self, hidden):
-        return self.projection(hidden)
-
-    def use_grouped_projection(self, capacity):
-        from flide import settings
-
-        # A graph chooses once per read bucket. Keep the merged GEMM for
-        # small reads and the fixed reduction order for invariant batches.
-        return capacity >= 64 and self.projection.weight.is_cuda and not settings.batch_invariant
-
-    def score_options(self, hidden, decisions, tasks=None):
-        if tasks is None or not hidden.is_contiguous():
-            q, k = self(hidden).chunk(2, dim=-1)
-        else:
-            from flide.kernels.pointer import project
-
-            # Q only at decision rows, K everywhere else. The packer keeps
-            # the leading placeholder per group and Zev.logits drops it.
-            q = k = project(hidden, self.projection.weight, self.projection.bias, tasks)
-        matches = q.index_select(0, decisions) * k
-        return _pointer_scores(matches, self.heads, self.layers, self.temperature)[:, None]
-
-
-@register("zev", format_ids=("zev",))
-class Zev(JevAny):
-    """Text-only causal option forks and a calibrated multi-head pointer readout."""
-
-    backbones = ("qwen3_5", "qwen3_5_text")
-    backbone_options = {"vision": False, "causal_options": True}
-    merge_lora = False
-    images = False
-    max_score_levels = 256
-    attention = "causal_options"
-    _score = Drex._score
-    max_state = max_row = max_tokens = 65536
-
-    @classmethod
-    def detect(cls, model_dir, config, decision_config):
-        meta = _meta(model_dir)
-        return (meta is not None and meta.get("decision_mode") == "pointer"
-                and meta.get("attention_mode") == cls.attention)
-
-    @classmethod
-    def run_dir(cls, model_dir):
-        if any((Path(model_dir) / d / "adapter_config.json").exists() for d in ("", "lora")):
-            raise ValueError("Zev inference requires a standalone checkpoint with embedded decision tokens")
-        return model_dir
-
-    def __init__(self, model_dir, tokenizer=None, temperature=None):
-        if tokenizer is None:
-            tokenizer = _saved_tokenizer(model_dir)
-        super().__init__(model_dir, tokenizer, temperature)
-        m = self.meta
-        if (m.get("decision_mode") != "pointer" or m.get("attention_mode") != self.attention
-                or m.get("chunk_interaction_layers") or m.get("multimodal")):
-            raise ValueError("Zev requires causal_options with a text pointer and no chunk interaction")
-        self.global_decision = bool(m.get("global_decision"))
-        self.heads = int(m.get("pointer_heads", 1))
-        if self.heads < 2 or self.dim % self.heads:
-            raise ValueError("Zev pointer_heads must be > 1 and divide head_dim")
-        self.width = self.dim // self.heads
-        h = m["head"]
-        hidden = h["residual.first.weight"].shape[0]
-        self.layers = []
-        for name, n, out in (("first", self.dim + self.heads, hidden),
-                             ("second", hidden, hidden), ("out", hidden, 1)):
-            w, b = (h[f"residual.{name}.{k}"].float() for k in ("weight", "bias"))
-            if w.shape != (out, n) or b.shape != (out,):
-                raise ValueError(f"invalid Zev residual.{name} shape")
-            self.layers.append((w, b))
-
-    def load_heads(self, backbone):
-        projection = super().load_heads(backbone)[READ]
-        return {READ: _ZevPointer(projection, self, backbone.device)}
-
-    def logits(self, rows):
-        x = torch.as_tensor(rows, dtype=torch.float32)
-        if x.shape[-1] == 1:
-            return x[1:, 0]  # Already scored and temperature-scaled on the device.
-        matches = x[1:, self.dim:] * x[0, :self.dim]
-        return _pointer_scores(matches, self.heads, self.layers, self.temperature)
-
-    def _group_key(self, name, q):
-        # Structured retrieval candidates with the same task share one decision.
-        if self.global_decision and isinstance(q, NoulQuestion) and isinstance(q.instructions, dict):
-            fields = q.instructions
-            field = "candidate_passage" if "candidate_passage" in fields else "candidate"
-            if isinstance(fields.get(field), str) and fields[field].strip():
-                task = {k: v for k, v in fields.items() if k not in (field, "candidate_title", "candidate_heading")}
-                criteria = q.criteria.model_dump(exclude_unset=True) if q.criteria is not None else None
-                return ("retrieval", json.dumps([task, criteria], sort_keys=True, ensure_ascii=False))
-        return ("single", name)
-
-    def plan(self, request, **options):
-        self._check(request)
-        if getattr(request, "media", None):
-            raise ValueError("Zev reads text only")
-        prefix = [self.state_id] + self._tokens(render(request.state, keep_empty=True))
-        groups = {}
-        for name, q in request.questions.items():
-            groups.setdefault(self._group_key(name, q), []).append(name)
-
-        suffixes, reads, segments, fields = [], [], [], {}
-        for names in groups.values():
-            branch, lengths, ends = [], [], []
-            for name in names:
-                q = request.questions[name]
-                kind, texts = _options(q, keep_empty=True)
-                instruction = [self.question_id] + self._tokens(render(q.instructions, keep_empty=True))
-                branch.extend(instruction)
-                spans = [[self.open_id] + self._tokens(t) + [self.close_id] for t in texts]
-                # Match evaluation's stable length sort, then read in API order.
-                order = sorted(range(len(spans)), key=lambda i: -len(spans[i]))
-                lengths.append((len(instruction), *(len(spans[i]) for i in order)))
-                positions = [0] * len(spans)
-                for i in order:
-                    branch.extend(spans[i])
-                    positions[i] = len(branch) - 1
-                fields[name] = (kind, len(texts), len(suffixes), len(ends))
-                ends.extend(positions)
-            branch.append(self.decide_id)
-            suffixes.append(branch)
-            reads.append((Read(READ, positions=(-1, *(e - len(branch) for e in ends))),))
-            segments.append(tuple(lengths))
-        plan = Plan(prefix, suffixes, reads, fields, attention=self.attention, segments=segments)
-        if plan.tokens > self.max_tokens:
-            raise ValueError(f"request is {plan.tokens} tokens, over the {self.max_tokens}-token limit")
-        return plan
-
-    def _question_logits(self, request, plan, outputs):
-        # Project the shared decision once, but normalize each candidate independently.
-        logits = [self.logits(branch[0]) for branch in outputs]
-        for name in request.questions:
-            kind, count, group, start = plan.data[name]
-            yield name, kind, logits[group][start:start + count]
 
 
 # SPDX-License-Identifier: Apache-2.0

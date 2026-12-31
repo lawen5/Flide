@@ -22,7 +22,8 @@ from ..formats.checkpoint import FileConfig, model_config, resolve_model
 from ..backbones.pack import PACKED_INPUT_BYTES, Job, pack
 from ..backbones import quant
 from .env import async_copies, check_cuda, check_torch, copies_done, empty_cache, synchronize, torch_fix
-from .schedule import MicroBatch, group as group_pieces, plan_levels, schedule, split_plan
+from .schedule import (MicroBatch, group as group_pieces, option_pieces, option_ranges, plan_levels,
+                       schedule, split_plan)
 from ..kernels import gpu, launcher
 from . import kcache
 from .memory import HybridMemoryManager, MemoryBudget
@@ -284,7 +285,7 @@ class Engine:
         return super().__new__(cls)
 
     def __init__(self, model: str, format: str | None = None, device: str | None = None, dtype: str | None = None,
-                 budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
+                 budget: int | None = None, backbone_options: dict | None = None, capture: bool | int | None = None,
                  session_cache_gb: float | str = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
                  adapters=None, share: "Engine | None" = None, adapter: str | None = None, prefill_chunk: int = 0,
                  stream_cache_gb: float = 2.0,
@@ -292,6 +293,8 @@ class Engine:
                  attention_backend: str | None = None, **format_options):
         """`device`: cuda:N (default cuda:0); "mlx", the default on a Mac, is the MLX engine (`__new__`); NAME:N, the
         device of the platform a package registers as NAME (`platforms`), which loads the backbone.
+        `capture`: positive startup graph token limit (default 8192 for option graphs, otherwise 4096).
+        False disables capture. True uses the runner's full grid or its default for dynamic option grids.
         `batch_invariant`: the batch-invariant products for every engine of the process (`settings`). `adapters`:
         a lora.Union of LoRA adapters to serve beside this checkpoint (serve --lora); this engine runs the base model.
         `share`: run on that engine's backbone as its adapter named `adapter`. `dtype`: None is the family's
@@ -303,6 +306,8 @@ class Engine:
         `experimental_prefix_tree`: enable tree execution and cross-request prefix caching. On managed
         CUDA backbones, `session_cache_gb` limits workspace and KV/state blocks even when caching is off.
         Zero or "auto" selects automatic sizing. Other backbones retain their own session cache semantics."""
+        if capture is not None and (not isinstance(capture, int) or (capture is not False and capture <= 0)):
+            raise ValueError("capture must be a positive token limit, True or False")
         if "state_pool_slots" in format_options:
             raise TypeError("state_pool_slots was removed. Use experimental_prefix_tree=True instead.")
         if experimental_prefix_tree and not session_cache_gb:
@@ -545,6 +550,10 @@ class Engine:
         self._diagnostic_graphs = graphs
         if kernels:
             kcache.tune()
+        if self.option_graphs is not None and (capture is None or capture is True):
+            capture = self.option_graphs.default_capture
+        if capture is None:
+            capture = 4096
         limit = None if capture is True else capture
         defer_tree_capture = bool(getattr(self.sessions, "layer_shapes", None))
         # On CUDA, skip ~7 GiB _tree_buffers() when _run_tree is inactive (e.g. TP>1 without worker arena,
@@ -706,9 +715,6 @@ class Engine:
         ranks = [profile, *(DeviceProfile(f, t, peak, 0, sampled) for f, t, peak, _ in workers)]
         available, limits = rank_budget(ranks, manual, KEEP)
 
-        def finalize(size):
-            return capacity(size, measurements["workspace_peak_bytes"]).after_profile(sampled, chunk)
-
         # The device snapshot includes resident session/live samples. Only
         # their unsampled shapes and discarded prefix probes need more space.
         graphs = getattr(self, "_diagnostic_graphs", None)
@@ -716,10 +722,20 @@ class Engine:
         session_plan = getattr(graphs, "graph_plan", None)
         hit_plan = getattr(hits, "graph_plan", None)
         plans = [p for p in (session_plan, hit_plan) if p is not None]
+        # Keep the same safety margin during binding as during pool sizing.
+        safety = 0 if manual is not None else int(total * KEEP)
         headroom = limits[0] - (manual or 0)
         allowance = 0
         for candidate in plans:
-            allowance += candidate.reserve(headroom - allowance, floor=peak)
+            allowance += candidate.reserve(headroom - allowance, floor=peak + safety)
+
+        def finalize(size):
+            # Optional graph scratch is a target within the existing pool.
+            # Keep the minimum runnable layout and the scheduler budget intact.
+            graph_workspace = hits.workspace_bytes if hit_plan and hit_plan.budget_bytes else 0
+            peak_bytes = max(measurements["workspace_peak_bytes"], graph_workspace)
+            return capacity(size, peak_bytes).after_profile(sampled, chunk)
+
         try:
             plan = finalize(available - (0 if manual is not None else allowance))
         except WorkspaceCapacityError:
@@ -727,7 +743,7 @@ class Engine:
                 raise
             # Optional captures cannot displace the minimum runnable layout.
             for candidate in plans:
-                candidate.reserve(0, floor=peak)
+                candidate.reserve(0, floor=peak + safety)
             allowance = 0
             plan = finalize(available)
         limits[0] -= allowance
@@ -761,7 +777,7 @@ class Engine:
             metadata_bytes=ws.metadata_bytes, input_capacity_bytes=ws.input_capacity,
             index_capacity_bytes=ws.index_capacity, scratch_bytes=ws.scratch.nbytes,
             cache_bytes=pool.nbytes if pool is not None else 0,
-            sample_tokens=sampled, safety_bytes=0 if manual is not None else int(total * KEEP),
+            sample_tokens=sampled, safety_bytes=safety,
             budget_bytes=available, max_cold_prefix_tokens=plan.max_prefix,
             max_forward_tokens=plan.max_forward, max_prefix_levels=plan.max_levels,
             model_context_tokens=self._model_context,
@@ -778,13 +794,16 @@ class Engine:
 
         pool = BlockPool(self._memory_spec, self.init_memory_manager(budget), self.sessions)
         pool.memory_profile = getattr(getattr(self.backbone, "_local", self.backbone), "memory_profile", None)
+        # Session graph binding can use spare device memory. Allocate the
+        # mandatory workspace first so that it is excluded from that headroom.
+        workspace = pool.make_workspace(self._memory_spec)
         if pool.store is not None:
             self._bind_store(pool.store)
         elif self.sessions is not None:
             self.sessions.budget = pool.nbytes
         # Only the mixed layout exposes GDN state marks to the decoder.
         self.state_pool = pool if self.sessions is not None and pool.store is None else None
-        self.backbone.layer_workspace = pool.make_workspace(self._memory_spec)
+        self.backbone.layer_workspace = workspace
         self.runtime_pool = pool
         self._validate_chunk()
 
@@ -1183,7 +1202,9 @@ class Engine:
                             chunks[0] += ran
                             # Each piece reads the same private checkpoint. Never
                             # combine them into a multi-job batch with one IO map.
-                            for piece in split_plan(i, p, layout.tail_budget, s):
+                            pieces = (option_pieces(i, p, layout.tail_ranges, s) if layout.tail_ranges
+                                      else split_plan(i, p, layout.tail_budget, s))
+                            for piece in pieces:
                                 yield MicroBatch([piece], piece.job.tokens)
                     except WorkspaceCapacityError:
                         arena.chunk_rejections += 1
@@ -1826,8 +1847,7 @@ class Engine:
                 f"KV/state and workspace for {n} tokens exceed the cold prefix limit "
                 f"{bounds.max_prefix} tokens")
         index_bytes = chunk_map_bytes(n, pool.rows, chunk) if ws.packed_inputs else 0
-        slots = plan_levels(plan)
-        limit = ws.token_limit(ws.storage.nbytes, slots, index_bytes=index_bytes)
+        limit = ws.token_limit(ws.storage.nbytes, 1, index_bytes=index_bytes)
         if chunk + 2 > limit or private > pool.blocks:
             raise WorkspaceCapacityError(
                 f"chunked prefill for {n} tokens needs {private} private KV/state blocks plus "
@@ -1837,7 +1857,22 @@ class Engine:
         tail_budget = min(budget, limit)
         last = (n - 1) // chunk * chunk
         tail = n - last + sum(map(len, plan.suffixes))
-        if tail > tail_budget or plan.attention == "causal_options":
+        if plan.attention == "causal_options":
+            from .memory.workspace import layer_bytes
+
+            # Prefill uses one slot. Each subsequent piece reads the private
+            # checkpoint and uses its own slots. Lease the largest actual shape,
+            # not the longest chunk combined with the widest decision batch.
+            maps = PackedMaps.prefix(n, n, (), pool.rows) if ws.packed_inputs else PackedMaps()
+            ranges = option_ranges(plan, tail_budget, n, bounds.max_levels if bounds else None,
+                                   PackedPlanner(ws), maps)
+            shapes = [(chunk + 2, 1)]
+            for branches in ranges:
+                shapes.append((sum(len(plan.suffixes[b]) for b in branches),
+                               1 + sum(len(plan.segments[b]) for b in branches)))
+            peak, levels = max(shapes, key=lambda shape: layer_bytes(ws.compute_layout, *shape))
+            return ChunkLayout(chunk, n, tail_budget, peak, private, index_bytes, levels, ranges)
+        if tail > tail_budget:
             # Finish the prefix once, then share its read-only history across suffix batches.
             last = n
             tail = max(piece.job.tokens for piece in split_plan(0, plan, tail_budget, {"start": n}))
@@ -1975,7 +2010,13 @@ class Engine:
                     yield RequestPlan(p, mark, chunk=layout)
                     continue
 
-                if n - start + branch > single_limit:
+                if p.attention == "causal_options":
+                    cap = bounds.max_levels if bounds else None
+                    if packed.tokens > single_limit or (cap is not None and depth > cap):
+                        # Validate every group before reserving any blocks. The
+                        # whole-request layout still bounds cross-request batching.
+                        option_ranges(p, self.budget, start, cap, planner, single)
+                elif n - start + branch > single_limit:
                     raise WorkspaceCapacityError(
                         f"request needs {n-start+branch} tokens, workspace limit {single_limit}")
                 if mark is not None and not room.add(mark, 0):
@@ -2030,8 +2071,8 @@ class Engine:
         with contextlib.ExitStack() as active:
             # Keep the same workspace for every chunk and suffix of this request.
             ws = self.backbone.layer_workspace
-            slots = plan_levels(plan)
-            active.enter_context(ws.borrow(layout.workspace_tokens, slots, index_bytes=layout.index_bytes))
+            active.enter_context(ws.borrow(layout.workspace_tokens, layout.workspace_levels,
+                                            index_bytes=layout.index_bytes))
             with pool.prepare([(0, n)], reads, active, resumes=resumes, required=True, reserved=writer) as owner:
                 mark = owner.marks[0, n][0]
                 owner.accumulator = ws.accumulator

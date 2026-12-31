@@ -17,9 +17,11 @@ sees whole without a mask, the rest masked by each query's own range (main's exa
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 
+from .. import settings
 from ..states import PAGE
 
 try:
@@ -31,6 +33,13 @@ try:
 except ImportError:  # pragma: no cover - CPU environments without Triton still run attention_tree_ref
     triton = None
     tl = None
+
+
+class TreeTiles(NamedTuple):
+    """[tile count, first row, ..., exclusive end] in device int32 storage."""
+    offsets: torch.Tensor
+    block: int
+    persistent: bool = False
 
 
 if triton is not None:
@@ -118,15 +127,41 @@ if triton is not None:
         G: tl.constexpr, D: tl.constexpr, PAGE_SIZE: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
         SPAN0_PAGED: tl.constexpr, HAS_SPAN3: tl.constexpr, HAS_SPAN4: tl.constexpr,
+        INVARIANT: tl.constexpr = False, TILES=None, tile_id=None,
     ):
         """Block-tiled 3/4/5-span attention kernel: program (pid_m, h) keeps T on gridDim.x; the last tiles (the leaves,
         which see the most keys) run first."""
-        pid_m = tl.num_programs(0) - 1 - tl.program_id(0)
+        pid_m = tl.num_programs(0) - 1 - tl.program_id(0) if tile_id is None else tile_id
         h = tl.program_id(1)
         hk = h // G
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        if TILES is not None:
+            start = tl.load(TILES + 1 + pid_m)
+            end = tl.load(TILES + 2 + pid_m)
+            offs_m = start + tl.arange(0, BLOCK_M)
+            mq = offs_m < end
+        elif INVARIANT:
+            # Start a tile at each change of span origins, or at a regular
+            # BLOCK_M boundary. Otherwise a neighbour can move the first key
+            # block and change the online softmax reduction order. The grid
+            # has one candidate per row, including during graph replay.
+            first = pid_m % BLOCK_M == 0
+            for s in tl.static_range(5):
+                col = RANGES + 2 * s * T
+                prev = tl.load(col + pid_m - 1, pid_m > 0, other=0)
+                first = first | (tl.load(col + pid_m) != prev)
+            if not first:
+                return
+            offs_m = pid_m + tl.arange(0, BLOCK_M)
+            end = tl.minimum(T, (pid_m // BLOCK_M + 1) * BLOCK_M)
+            changed = offs_m >= end
+            for s in tl.static_range(5):
+                col = RANGES + 2 * s * T
+                changed = changed | (tl.load(col + offs_m, offs_m < end, other=0) != tl.load(col + pid_m))
+            mq = offs_m < tl.min(tl.where(changed, offs_m, end), 0)
+        else:
+            offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+            mq = offs_m < T
         offs_d = tl.arange(0, D)
-        mq = offs_m < T
         offs_m64 = offs_m.to(tl.int64)
 
         q = tl.load(
@@ -176,6 +211,27 @@ if triton is not None:
             out.to(O.dtype.element_ty),
             mask=mq[:, None],
         )
+
+    @triton.jit(do_not_specialize=["T", "PT_LEN", "MAX_POOL_PAGES"])
+    def _attention_tree_persistent(
+        Q, K_live, V_live, K_pool, V_pool, PAGE_TABLE, RANGES, O,
+        scale_log2, T, PT_LEN, MAX_POOL_PAGES,
+        sq_t, sq_h, skl_t, skl_h, svl_t, svl_h, skp_b, skp_t, skp_h, svp_b, svp_t, svp_h, so_t, so_h,
+        G: tl.constexpr, D: tl.constexpr, PAGE_SIZE: tl.constexpr,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+        SPAN0_PAGED: tl.constexpr, HAS_SPAN3: tl.constexpr, HAS_SPAN4: tl.constexpr,
+        INVARIANT: tl.constexpr, TILES,
+    ):
+        """Fixed grid for replay. Each head walks just this batch's tiles, leaves first."""
+        count = tl.load(TILES)
+        for task in range(tl.program_id(0), count, tl.num_programs(0)):
+            _attention_tree_tiled(
+                Q, K_live, V_live, K_pool, V_pool, PAGE_TABLE, RANGES, O,
+                scale_log2, T, PT_LEN, MAX_POOL_PAGES,
+                sq_t, sq_h, skl_t, skl_h, svl_t, svl_h, skp_b, skp_t, skp_h, svp_b, svp_t, svp_h, so_t, so_h,
+                G, D, PAGE_SIZE, BLOCK_M, BLOCK_N, SPAN0_PAGED, HAS_SPAN3, HAS_SPAN4,
+                INVARIANT, TILES, count - 1 - task,
+            )
 
 
 def attention_tree_ref(
@@ -268,6 +324,7 @@ def attention_tree(
     page_table: torch.Tensor | None = None,
     page_size: int = PAGE,
     scratch=torch,
+    tiles: TreeTiles | None = None,
 ) -> torch.Tensor:
     """3/4/5-span paged/live attention dispatcher: TensorCore-tiled Triton on CUDA, exact reference elsewhere."""
     T, H_q, D = q.shape
@@ -313,8 +370,18 @@ def attention_tree(
         scale_log2 = float(scale) * (1.0 / math.log(2.0))
         cfg = _config(q_c.device, q_c.dtype, D)   # main's tiles for this card, dtype and head size
         has_span3 = ranges_c.shape[0] >= 8
-        grid = (triton.cdiv(T, cfg["BLOCK_M"]), H_q)
-        _attention_tree_tiled[grid](
+        kernel = _attention_tree_tiled
+        blocks = T if settings.batch_invariant else triton.cdiv(T, cfg["BLOCK_M"])
+        if tiles is not None:
+            if tiles.block != cfg["BLOCK_M"]:
+                raise ValueError("tree tile size disagrees with attention configuration")
+            # Eager uses the exact table shape. Captures read the count on
+            # device and keep the same grid across different trees.
+            blocks = tiles.offsets.numel() - 2
+            if tiles.persistent:
+                kernel = _attention_tree_persistent
+                blocks = min(blocks, triton.cdiv(gpu.sms(q.device), H_q))
+        kernel[(blocks, H_q)](
             q_c, kl_c, vl_c, kp_c, vp_c, pt, ranges_c, o,
             scale_log2, T, pt_len, max_pool_pages,
             q_c.stride(0), q_c.stride(1),
@@ -326,6 +393,7 @@ def attention_tree(
             G=H_q // H_kv, D=D, PAGE_SIZE=page_size,
             BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"],
             SPAN0_PAGED=span0_paged, HAS_SPAN3=has_span3, HAS_SPAN4=ranges_c.shape[0] == 10,
+            INVARIANT=settings.batch_invariant, TILES=tiles.offsets if tiles is not None else None,
             num_warps=cfg["num_warps"], num_stages=cfg["num_stages"], **gpu.SAME_BITS,
             **({"waves_per_eu": cfg["waves_per_eu"]} if "waves_per_eu" in cfg else {}),
         )

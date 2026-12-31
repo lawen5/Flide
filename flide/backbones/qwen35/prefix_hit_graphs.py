@@ -27,10 +27,14 @@ class PooledGraphs:
         self.replays = self.capture_failures = self.budget_skips = 0
         self.budget_bytes = self.used_bytes = self.peak_capture_bytes = 0
         self.graph_plan = self._pool = None
+        self.workspace_bytes = 0
 
     def _clear(self):
         self.graphs.clear()
         self._pool = None
+
+    def _capture_lengths(self, max_tokens):
+        return [n for n in self.lengths if n <= max_tokens]
 
     def _shapes(self, lengths):
         return lengths
@@ -47,7 +51,7 @@ class PooledGraphs:
         for limit in (model_limit, request_limit):
             if limit:
                 max_tokens = min(max_tokens, limit - self.history)
-        lengths = [n for n in self.lengths if n <= max_tokens]
+        lengths = self._capture_lengths(max_tokens)
         self.graph_plan = GraphPlan(bb.device, self._shapes(lengths), retain=False)
         previous = getattr(bb, "layer_workspace", None)
         try:
@@ -59,6 +63,10 @@ class PooledGraphs:
                 bb.layer_workspace = LayerWorkspace(bb.device, size, probe, spec.workspace, packed_inputs=True,
                                                     input_tokens=lengths[0], index_bytes=16)
             self.graph_plan.profile(lambda n: self._record(bb, n))
+            if self.graph_plan.sampled and self.slots > 1:
+                # The normal batch target accounts for only one state. The
+                # final pool adds its own index region, unlike the probe.
+                self.workspace_bytes = layer_bytes(spec.workspace, lengths[0], self.slots)
         except torch.OutOfMemoryError:
             # Optional graphs must never prevent the mandatory workspace from fitting.
             self.capture_failures += 1
@@ -73,14 +81,14 @@ class PooledGraphs:
         plan = self.graph_plan
         self.budget_bytes = plan.budget_bytes
         plan.bind(lambda n: self._record(bb, n), discard=self.graphs.pop)
+        if plan.capture_oom:
+            self.capture_failures += 1
+            log.warning("Out of memory during CUDA graph binding. Retained %d graphs.", len(self.graphs))
         self.peak_capture_bytes = plan.peak_capture_bytes
-        if plan.used_bytes > self.budget_bytes:
-            log.warning("Pooled graphs grew to %d bytes during startup, budget %d. Using eager execution.",
-                        plan.used_bytes, self.budget_bytes)
-            plan.skipped += len(self.graphs)
-            self._clear()
-        else:
-            self.used_bytes = plan.used_bytes
+        self.used_bytes = plan.used_bytes
+        log.info("Pooled CUDA graphs: %d captured, %d bytes used, %d planned (delta %+d), %d skipped",
+                 len(self.graphs), self.used_bytes, self.budget_bytes,
+                 self.used_bytes - self.budget_bytes, plan.skipped)
         self.budget_skips = plan.skipped
 
 
@@ -124,6 +132,8 @@ class PrefixHitGraphs(PooledGraphs):
                     outputs = bb.forward(batch)
                 self.graphs[length] = graph, batch, outputs, ws
                 return True
+        except torch.OutOfMemoryError:
+            raise
         except RuntimeError as exc:
             self.capture_failures += 1
             log.warning("Skipping prefix hit graph for %d tokens: %s", length, str(exc)[:200])

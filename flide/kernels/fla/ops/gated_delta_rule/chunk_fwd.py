@@ -42,6 +42,25 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     BK: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    PERSISTENT: tl.constexpr = False,
+):
+    i_bh = tl.program_id(1).to(tl.int64)
+    if PERSISTENT:
+        # Captured trees prefix their compact list with a count row.
+        count = tl.load(chunk_indices).to(tl.int32)
+        for idx in range(tl.program_id(0), count, tl.num_programs(0)):
+            _solve_chunk(k, g, beta, A, cu_seqlens, chunk_indices + 2, T, idx, i_bh,
+                         H, HV, K, BT, BC, BK, USE_G, IS_VARLEN)
+    else:
+        _solve_chunk(k, g, beta, A, cu_seqlens, chunk_indices, T, tl.program_id(0), i_bh,
+                     H, HV, K, BT, BC, BK, USE_G, IS_VARLEN)
+
+
+@triton.jit
+def _solve_chunk(
+    k, g, beta, A, cu_seqlens, chunk_indices, T, i_t, i_bh,
+    H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, BT: tl.constexpr,
+    BC: tl.constexpr, BK: tl.constexpr, USE_G: tl.constexpr, IS_VARLEN: tl.constexpr,
 ):
     """
     Fused kernel: compute beta * K @ K^T (lower triangular) + solve_tril (I+A)^{-1} in one pass.
@@ -56,7 +75,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     4. Block merge to get full (I+A)^{-1}
     5. Write result to A (output)
     """
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_t = i_t.to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
 
     if IS_VARLEN:

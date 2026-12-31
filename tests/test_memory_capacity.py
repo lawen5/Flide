@@ -112,7 +112,7 @@ def test_option_workspace_fits_full_budget_and_checks_extra_instructions(minimum
     plan.segments = [((3, 3),) * 3]
     with pytest.raises(WorkspaceCapacityError, match="workspace limit"):
         engine.admit_round([plan])
-    with pytest.raises(WorkspaceCapacityError, match="unsplittable"):
+    with pytest.raises(WorkspaceCapacityError, match="decision group 0 needs 4096 tokens with 4 recurrent slots"):
         schedule([plan], 4096, workspace=ws)
 
 
@@ -257,6 +257,50 @@ def test_automatic_budget_oom_stops_at_unsplittable_floor(monkeypatch):
     assert probes == [(256, None), (192, None)]
 
 
+@pytest.mark.parametrize("available,expected", [(96, True), (2, False)])
+def test_largest_option_graph_needs_two_states_without_increasing_budget(monkeypatch, available, expected):
+    from flide.backbones.qwen35.option_graphs import OptionGraphs
+    from flide.runtime.memory import AttentionSpec, MemorySpec, RecurrentSpec
+
+    eng, _ = _profile_engine(monkeypatch, budget=128)
+    eng._memory_spec = MemorySpec(torch.bfloat16, (AttentionSpec(0, (1, 8)),),
+                                  (RecurrentSpec(1, (1, 32, 32), (4, 16)),),
+                                  workspace=((128, 4096, 0),), packed_inputs=True)
+    graphs = eng.option_graphs = OptionGraphs(paged=False)
+    # Exercise the real probe and final pool planning without CUDA capture.
+    def fits(bb, shape):
+        ws = bb.layer_workspace
+        return ws.token_limit(ws.storage.nbytes, graphs.slots) >= shape[0]
+
+    monkeypatch.setattr(graphs, "_record", fits)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (available << 20, 128 << 20))
+    graphs.profile(eng.backbone, eng._memory_spec, eng.budget)
+    eng._plan_runtime_pool(1 << 20, (0, 0), (0, 0))
+    assert eng.budget == 128
+    assert fits(eng.backbone, (128, 8)) is expected
+    assert bool(graphs.budget_bytes) is expected
+    assert not graphs.graph_plan.failed
+
+
+def test_workspace_is_allocated_before_session_graph_binding(monkeypatch):
+    from flide.runtime.memory.block_pool import BlockPool
+
+    eng, _ = _profile_engine(monkeypatch)
+    eng.sessions = SimpleNamespace(min_tokens=64)
+    make_workspace = BlockPool.make_workspace
+    order = []
+
+    def allocate(pool, spec):
+        ws = make_workspace(pool, spec)
+        order.append("workspace")
+        return ws
+
+    monkeypatch.setattr(BlockPool, "make_workspace", allocate)
+    monkeypatch.setattr(eng, "_bind_store", lambda store: order.append("graphs"))
+    eng._plan_runtime_pool(1 << 20, (0, 0), (0, 0))
+    assert order == ["workspace", "graphs"]
+
+
 @pytest.mark.parametrize("manual,free", [(None, 190), (32, 190), (32, 60), (None, 60), (32, 109), (None, 97)])
 def test_hit_graph_headroom_is_separate_from_manual_pool_and_optional(monkeypatch, manual, free):
     from flide.backbones import graph_plan
@@ -275,6 +319,7 @@ def test_hit_graph_headroom_is_separate_from_manual_pool_and_optional(monkeypatc
     profile = eng.pool_profile
     allowance = profile["hit_graph_budget_bytes"]
     assert allowance == eng.hit_graphs.budget_bytes
+    assert probe._floor == profile["transient_peak_bytes"] + profile["safety_bytes"]
     assert profile["graph_sample_count"] == 2 and profile["graph_planned_count"] == 4
     assert profile["graph_estimate_bytes"] == 96 * mib
     expected, skipped = {190: (96, 0), 60: (0, 4), 109: (64, 2), 97: (64, 2)}[free]
